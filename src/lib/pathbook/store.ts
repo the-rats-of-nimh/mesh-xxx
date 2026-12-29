@@ -6,6 +6,7 @@ import { paintRepeaters, storeTrace, type SnrReading } from "./trace.ts";
 import { pairKey, type Place } from "./los.ts";
 import { loadSight } from "./sight.ts";
 import { ackDeadline } from "../radio/ack.ts";
+import { playChime } from "./chime.ts";
 import { applyAttempt, commitPath, dropRadioPath, findCandidate, firstTry, PATH_LIMIT, pathIdFor, placePath, rank, recordReturn, reflowBook, removePath, resetAckStats, reviseAck, setLocked, tryNext } from "./book.ts";
 import { hopDelays, segmentCount } from "./colors.ts";
 import { ackTarget, afterMiss, findAcked, markAccepted, markAcked, markMissed, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored, TABLE_FULL_WAIT_MS } from "./outbox.ts";
@@ -277,6 +278,8 @@ type DeskState = {
   placing: "you" | "contact" | null;
   tracing: boolean;
   radio: RadioStatus;
+  /** Favorites with a message that has not been opened. */
+  unread: string[];
   ready: boolean;
   generation: number;
   hydrate: () => void;
@@ -385,6 +388,11 @@ function arm(get: () => DeskState, set: (partial: Partial<DeskState>) => void, p
       set({ playback: { ...current, lit } });
     });
   }
+}
+
+/** Whether this contact's messages are the ones on screen. */
+function threadOpen(desk: DeskFile, contactId: string): boolean {
+  return (desk.mode ?? "contacts") === "contacts" && desk.activeId === contactId;
 }
 
 function syncLead(get: () => DeskState) {
@@ -744,6 +752,7 @@ export const useDesk = create<DeskState>((set, get) => ({
   fitToken: 0,
   placing: null,
   tracing: false,
+  unread: [],
   radio: idleRadio,
   ready: false,
   generation: 0,
@@ -1356,6 +1365,15 @@ export const useDesk = create<DeskState>((set, get) => ({
             books: { ...desk.books, [contact.id]: { ...book, messages: [...book.messages, message].sort((a, b) => a.at - b.at) } },
           },
         });
+        if (contact.favorite !== true) return;
+        const open = threadOpen(get().desk, contact.id);
+        if (open && (typeof document === "undefined" || !document.hidden)) return;
+        const unread = get().unread;
+        set({
+          unread: open || unread.includes(contact.id) ? unread : [...unread, contact.id],
+          radio: { ...get().radio, message: `New message from ${contact.manualName || contact.name}.` },
+        });
+        void playChime();
       },
       onTrace: (readings: SnrReading[]) => {
         if (readings.length === 0) return;
@@ -1463,7 +1481,7 @@ export const useDesk = create<DeskState>((set, get) => ({
     clearVault();
     forgetHistory();
     forgetRadio();
-    set({ desk: emptyDesk(), playback: null, radio: idleRadio, generation: get().generation + 1 });
+    set({ desk: emptyDesk(), playback: null, unread: [], radio: idleRadio, generation: get().generation + 1 });
   },
 }));
 
@@ -1476,4 +1494,10 @@ export function useActiveBook(): Book {
 useDesk.subscribe((state, previous) => {
   if (!state.ready) return;
   if (state.desk !== previous.desk) writeDesk(state.desk);
+});
+
+// However a contact comes to be open, its messages are now read.
+useDesk.subscribe((state) => {
+  if (!state.unread.some((id) => threadOpen(state.desk, id))) return;
+  useDesk.setState({ unread: state.unread.filter((id) => !threadOpen(state.desk, id)) });
 });

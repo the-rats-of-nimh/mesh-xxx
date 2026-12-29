@@ -10,6 +10,7 @@ import { RadioCli } from "@/components/pathbook/radio-cli";
 import { RadioSetup } from "@/components/pathbook/radio-setup";
 import { AvatarPhoto, cropDialogEvent } from "@/components/pathbook/avatar";
 import { Button, lit, litIcon } from "@/components/ui/button";
+import { armChime } from "@/lib/pathbook/chime";
 import { DEFAULT_BUBBLE } from "@/lib/pathbook/bubble";
 import { onUsFrequency } from "@/lib/radio/self";
 import { useDesk } from "@/lib/pathbook/store";
@@ -102,6 +103,7 @@ function FavoriteStar({
 function ContactTab({
   contact,
   selected,
+  unread,
   editing,
   onSelect,
   onEdit,
@@ -110,6 +112,7 @@ function ContactTab({
 }: {
   contact: Contact;
   selected: boolean;
+  unread: boolean;
   editing: boolean;
   onSelect: () => void;
   onEdit: () => void;
@@ -117,6 +120,10 @@ function ContactTab({
   onFavorite: (favorite: boolean) => void;
 }) {
   const pencil = useRef<HTMLButtonElement>(null);
+  const tab = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (unread) tab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [unread]);
   const panel = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState<{ top: number; left: number } | null>(null);
   useEffect(() => {
@@ -146,8 +153,14 @@ function ContactTab({
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [editing, onClose]);
   return (
-    <div className="relative shrink-0">
-      <div className={cn("flex h-11 items-center rounded-lg border", selected ? "border-foreground/25 bg-muted" : "border-border bg-card")}>
+    <div ref={tab} className="relative shrink-0">
+      <div
+        className={cn(
+          "flex h-11 items-center rounded-lg border",
+          selected ? "border-foreground/25 bg-muted" : "border-border bg-card",
+          unread && "unread-flash",
+        )}
+      >
         <button
           type="button"
           role="tab"
@@ -157,6 +170,7 @@ function ContactTab({
         >
           <AvatarPhoto id={contact.id} className="size-6" />
           {contact.manualName || contact.name}
+          {unread ? <span className="sr-only">, new message</span> : null}
         </button>
         <FavoriteStar
           on={contact.favorite === true}
@@ -375,6 +389,9 @@ export function Desk() {
   const traces = traceList ?? EMPTY_TRACES;
   const activeTraceId = useDesk((state) => state.desk.activeTraceId);
   const radio = useDesk((state) => state.radio);
+  const unread = useDesk((state) => state.unread);
+  // The contact tabs are hidden in the other views, so the way back to them flashes instead.
+  const unreadElsewhere = mode !== "contacts" && contacts.some((contact) => contact.favorite && unread.includes(contact.id));
   const self = useDesk((state) => state.desk.self);
   const connect = useDesk((state) => state.connect);
   const disconnect = useDesk((state) => state.disconnect);
@@ -387,6 +404,7 @@ export function Desk() {
     hydrate();
     setPorts(radioAvailable());
   }, [hydrate]);
+  useEffect(() => armChime(), []);
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
@@ -405,9 +423,12 @@ export function Desk() {
               const value = event.target.value;
               setMode(value === "traces" || value === "repeaters" ? value : "contacts");
             }}
-            className="h-11 rounded-md border border-border bg-card px-3 text-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            className={cn(
+              "h-11 rounded-md border border-border bg-card px-3 text-sm outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+              unreadElsewhere && "unread-flash",
+            )}
           >
-            <option value="contacts">Contacts</option>
+            <option value="contacts">{unreadElsewhere ? "Contacts (new message)" : "Contacts"}</option>
             <option value="traces">Traces</option>
             <option value="repeaters">Repeaters</option>
           </select>
@@ -484,6 +505,7 @@ export function Desk() {
                   key={contact.id}
                   contact={contact}
                   selected={contact.id === activeId}
+                  unread={unread.includes(contact.id)}
                   editing={contact.id === editingId}
                   onSelect={() => select(contact.id)}
                   onEdit={() => {

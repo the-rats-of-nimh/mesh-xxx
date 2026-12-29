@@ -12,6 +12,7 @@ let sends: Sent[] = [];
 let open = false;
 let clearFails = false;
 let floodsGoDirect = false;
+let chimes = 0;
 /** What the app last wrote as the contact's path on the radio. Null means no path. */
 let onRadio: string | null | undefined;
 
@@ -32,6 +33,7 @@ Object.assign(globalThis, {
 
 const nothing = async () => undefined;
 mock.module(new URL("./sight.ts", import.meta.url).href, { namedExports: { loadSight: async () => new Map() } });
+mock.module(new URL("./chime.ts", import.meta.url).href, { namedExports: { playChime: async () => void (chimes += 1) } });
 mock.module(new URL("../radio/link.ts", import.meta.url).href, {
   namedExports: {
     clearContactPath: async () => {
@@ -114,6 +116,7 @@ describe("sending through the store", () => {
     sends = [];
     clearFails = false;
     floodsGoDirect = false;
+    chimes = 0;
     useDesk.getState().reset();
     useDesk.setState({ ready: true });
     useDesk.getState().connect("usb");
@@ -265,6 +268,57 @@ describe("sending through the store", () => {
     for (let round = 0; round < 2; round += 1) await wait(20_000);
     assert.equal(sends.at(-1)?.mode, "flood");
     assert.match(useDesk.getState().radio.message, /instead of flooding/);
+  });
+
+  describe("an inbound message", () => {
+    const bo = "bb".repeat(32);
+    beforeEach(() => {
+      const desk = useDesk.getState().desk;
+      const [ada] = desk.contacts;
+      useDesk.setState({
+        desk: {
+          ...desk,
+          contacts: [
+            { ...ada!, favorite: true },
+            { ...ada!, id: "bo", name: "Bo", publicKey: bo, favorite: true },
+            { ...ada!, id: "cy", name: "Cy", publicKey: "cc".repeat(32), favorite: false },
+          ],
+          books: { ...desk.books, bo: { ...book(), messages: [] }, cy: { ...book(), messages: [] } },
+        },
+      });
+    });
+    afterEach(() => void Reflect.deleteProperty(globalThis, "document"));
+    const alerts = () => ({ chimes, unread: useDesk.getState().unread });
+
+    it("chimes and flashes a favorite that is not open, until it is opened", () => {
+      events.onText(bo.slice(0, 12), "hi", 1);
+      assert.deepEqual(alerts(), { chimes: 1, unread: ["bo"] });
+      assert.equal(useDesk.getState().radio.message, "New message from Bo.");
+      events.onText(bo.slice(0, 12), "again", 2);
+      assert.deepEqual(alerts(), { chimes: 2, unread: ["bo"] });
+      useDesk.getState().select("bo");
+      assert.deepEqual(alerts(), { chimes: 2, unread: [] });
+    });
+
+    it("stays quiet for the open favorite and for contacts that are not favorites", () => {
+      events.onText(KEY.slice(0, 12), "hi", 1);
+      events.onText("cc".repeat(6), "hi", 1);
+      assert.deepEqual(alerts(), { chimes: 0, unread: [] });
+    });
+
+    it("alerts for the selected favorite while another view hides it", () => {
+      useDesk.getState().setMode("traces");
+      events.onText(KEY.slice(0, 12), "hi", 1);
+      assert.deepEqual(alerts(), { chimes: 1, unread: ["ada"] });
+      useDesk.getState().setMode("contacts");
+      assert.deepEqual(alerts(), { chimes: 1, unread: [] });
+    });
+
+    it("chimes for the open favorite when the page is in the background", () => {
+      Object.defineProperty(globalThis, "document", { value: { hidden: true }, configurable: true });
+      events.onText(KEY.slice(0, 12), "hi", 1);
+      assert.deepEqual(alerts(), { chimes: 1, unread: [] });
+    });
   });
 
   it("skips a planned path that has since been removed", async () => {

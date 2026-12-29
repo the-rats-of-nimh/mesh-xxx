@@ -113,3 +113,17 @@ body {
 .mesh-pulse {
   filter: drop-shadow(0 0 3px #fff) drop-shadow(0 0 8px #f4f1ea);
 }
+
+/* Slow enough to be safe to look at. With reduced motion it stays lit instead of flashing. */
+.unread-flash {
+  border-color: var(--color-wait);
+  background: color-mix(in srgb, var(--color-wait) 30%, var(--color-card));
+  animation: unread-flash 1.2s ease-in-out infinite;
+}
+
+@keyframes unread-flash {
+  50% {
+    border-color: var(--color-border);
+    background: var(--color-card);
+  }
+}
