@@ -25,12 +25,7 @@ export function decodePath(outPathLen: number, outPath: ArrayLike<number>): stri
     }
     return hops;
   }
-  if (raw < 64) return [];
-  let end = Math.min(outPath.length, 64);
-  while (end > 0 && outPath[end - 1] === 0) end -= 1;
-  const hops: string[] = [];
-  for (let index = 0; index < end; index += 1) hops.push((outPath[index] ?? 0).toString(16).padStart(2, "0"));
-  return hops;
+  return [];
 }
 
 /**

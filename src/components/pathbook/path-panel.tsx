@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Info, Lock, LockOpen } from "lucide-react";
+import { Info, Lock, LockOpen, Trash2 } from "lucide-react";
 import { Button, lit } from "@/components/ui/button";
-import { findCandidate, lineUp, reliability, repeaterScore, type Reliability } from "@/lib/pathbook/book";
+import { findCandidate, firstTry, lineUp, reliability, repeaterScore, type Reliability } from "@/lib/pathbook/book";
 import { ROUTE_HEX, ROUTE_SWATCH, routeColorIndex } from "@/lib/pathbook/colors";
-import { blockedBy, firstTry } from "@/lib/pathbook/regions";
 import { nodeAt } from "@/lib/pathbook/geo";
 import { useActiveBook, useDesk } from "@/lib/pathbook/store";
 import { TraceResult } from "@/components/pathbook/trace-builder";
@@ -173,21 +172,9 @@ function InfoTip({ label, align = "start", children }: { label: string; align?: 
 function ScoreInfo({ report }: { report: Reliability }) {
   return (
     <InfoTip label="How this score was calculated" align="end">
-      <span className="block font-medium">Counted. The score is the sum, held between 1 and 100.</span>
+      <span className="block font-medium">Estimated chance that a send on this path is acked.</span>
       <ul className="mt-2 flex flex-col gap-2">
-        {report.counted.map((factor) => (
-          <li key={factor.label}>
-            <span className="font-medium">
-              {factor.label}
-              {factor.points != null ? ` · ${factor.points}` : ""}
-            </span>
-            <span className="mt-0.5 block text-pretty text-muted-foreground">{factor.detail}</span>
-          </li>
-        ))}
-      </ul>
-      <span className="mt-3 block font-medium">Not in a trace. Not counted.</span>
-      <ul className="mt-2 flex flex-col gap-2">
-        {report.pending.map((factor) => (
+        {report.factors.map((factor) => (
           <li key={factor.label}>
             <span className="font-medium">{factor.label}</span>
             <span className="mt-0.5 block text-pretty text-muted-foreground">{factor.detail}</span>
@@ -311,7 +298,17 @@ function OrderMark({ position, total, onPlace }: { position: number; total: numb
   );
 }
 
-function ResetAckDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+function ConfirmDialog({
+  message,
+  action,
+  onCancel,
+  onConfirm,
+}: {
+  message: string;
+  action: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCancel();
@@ -324,19 +321,19 @@ function ResetAckDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfi
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="reset-ack-title"
+        aria-labelledby="confirm-title"
         className="w-full max-w-sm rounded-lg border border-border bg-card p-4 text-sm shadow-lg"
         onClick={(event) => event.stopPropagation()}
       >
-        <p id="reset-ack-title" className="text-pretty text-foreground">
-          Resetting the ACK stats will affect this route's ranking. Are you sure?
+        <p id="confirm-title" className="text-pretty text-foreground">
+          {message}
         </p>
         <div className="mt-4 flex justify-end gap-2">
           <Button type="button" variant="secondary" onClick={onCancel}>
             Cancel
           </Button>
           <Button type="button" variant="secondary" className={lit(true)} onClick={onConfirm}>
-            Reset
+            {action}
           </Button>
         </div>
       </div>
@@ -353,8 +350,6 @@ function CandidateRow({
   lead,
   radio,
   selected,
-  blocked,
-  region,
   fromName,
   toName,
   repeaters,
@@ -363,6 +358,7 @@ function CandidateRow({
   onPlace,
   onLock,
   onReset,
+  onDelete,
   onNode,
 }: {
   candidate: Candidate;
@@ -372,8 +368,6 @@ function CandidateRow({
   lead: boolean;
   radio: boolean;
   selected: boolean;
-  blocked: string | null;
-  region: string;
   fromName: string;
   toName: string;
   repeaters: Repeater[];
@@ -382,12 +376,13 @@ function CandidateRow({
   onPlace: (id: string, position: number) => void;
   onLock: (id: string) => void;
   onReset: (id: string) => void;
+  onDelete: (id: string) => void;
   onNode: (stop: Stop) => void;
 }) {
   const report = reliability(candidate);
   const tone = scoreTone(report.score);
   const [routeOpen, setRouteOpen] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<"reset" | "delete" | null>(null);
   const stops: Stop[] = [
     { name: fromName, kind: "companion", role: "self", score: null, acked: false },
     ...candidate.hops.map((hop) => {
@@ -410,6 +405,8 @@ function CandidateRow({
         onSelect(candidate.id);
       }}
       onKeyDown={(event) => {
+        // Keys pressed on a button inside the row belong to that button.
+        if (event.target !== event.currentTarget) return;
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         onSelect(candidate.id);
@@ -417,7 +414,6 @@ function CandidateRow({
       className={cn(
         "cursor-pointer rounded-lg border px-3 py-3",
         selected ? "border-foreground/25 bg-muted" : "border-border bg-card",
-        blocked ? "opacity-60" : "",
       )}
     >
       <div className="flex items-start justify-between gap-3">
@@ -464,6 +460,15 @@ function CandidateRow({
               {report.score}
             </span>
             <ScoreInfo report={report} />
+            <button
+              type="button"
+              aria-label="Delete route"
+              title="Delete route"
+              onClick={() => setConfirm("delete")}
+              className="-my-2 -mr-2 inline-flex p-2 text-subtle hover:text-bad focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Trash2 className="size-4" aria-hidden />
+            </button>
           </div>
         </div>
       </div>
@@ -472,18 +477,13 @@ function CandidateRow({
         <span className={resultClass(candidate.lastResult)}>{resultText(candidate.lastResult)}</span>
         {lead ? <span className="text-foreground">First try</span> : null}
         {radio ? <span>Latest return</span> : null}
-        {blocked ? (
-          <span className="text-bad">
-            Refuses {region} · {blocked}
-          </span>
-        ) : null}
         <span className="inline-flex items-center gap-2 tabular-nums">
           <span>
             {candidate.acks}/{candidate.attempts} acked
           </span>
           <button
             type="button"
-            onClick={() => setConfirm(true)}
+            onClick={() => setConfirm("reset")}
             className="text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             Reset
@@ -493,7 +493,22 @@ function CandidateRow({
           <span className="tabular-nums">Trace {Math.min(...candidate.trace.snrs).toFixed(1)} dB</span>
         ) : null}
       </div>
-      {confirm ? <ResetAckDialog onCancel={() => setConfirm(false)} onConfirm={() => { setConfirm(false); onReset(candidate.id); }} /> : null}
+      {confirm ? (
+        <ConfirmDialog
+          message={
+            confirm === "delete"
+              ? "Delete this route and its history? A later flood can find it again."
+              : "Resetting the ACK stats will affect this route's ranking. Are you sure?"
+          }
+          action={confirm === "delete" ? "Delete" : "Reset"}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => {
+            setConfirm(null);
+            if (confirm === "delete") onDelete(candidate.id);
+            else onReset(candidate.id);
+          }}
+        />
+      ) : null}
     </li>
   );
 }
@@ -507,6 +522,7 @@ export function PathPanel() {
   const placeCandidate = useDesk((state) => state.placeCandidate);
   const togglePathLock = useDesk((state) => state.togglePathLock);
   const resetPathStats = useDesk((state) => state.resetPathStats);
+  const deletePath = useDesk((state) => state.deletePath);
   const viewedId = useDesk((state) => state.viewedId);
   const playback = useDesk((state) => state.playback);
   const showNode = useDesk((state) => state.showNode);
@@ -529,7 +545,7 @@ export function PathPanel() {
   const committed = findCandidate(book, book.committedId);
   const diverged = latest && committed && latest.id !== committed.id;
   const highlighted = playback?.phase === "direct" && playback.pathId ? playback.pathId : (viewedId ?? ordered[0]?.id ?? null);
-  const firstOpen = firstTry(book, repeaters, region);
+  const firstOpen = firstTry(book);
 
   if (mode === "repeaters") return <NeighborColumn />;
 
@@ -549,7 +565,7 @@ export function PathPanel() {
       <section className="flex flex-col gap-3">
         <h3 className="text-xs font-medium tracking-wide text-subtle uppercase">Candidates</h3>
         <p className="text-xs text-pretty text-subtle">
-          The number is reliability, from 1 to 100. Sends start at the top. Click a number to move a path. Lock it to keep that spot. Four tries at most, reusing the same message. A missed ack is another try, not a second copy. Then it floods once.
+          The score is the estimated chance of an ack, out of 100. Recent results count most. Sends start at the top. Click a position to move a path. Lock it to keep that spot. A message gets two tries, then floods once. With no routes stored, it floods up to twice.
         </p>
         <ol className="flex flex-col gap-2">
           {ordered.map((candidate, index) => (
@@ -562,8 +578,6 @@ export function PathPanel() {
               lead={candidate.id === firstOpen?.id}
               selected={candidate.id === highlighted}
               radio={candidate.id === book.radioSlotId}
-              blocked={blockedBy(candidate.hops, repeaters, region)}
-              region={region || "the radio's region"}
               fromName={fromName}
               toName={toName}
               repeaters={repeaters}
@@ -572,6 +586,7 @@ export function PathPanel() {
               onPlace={placeCandidate}
               onLock={togglePathLock}
               onReset={resetPathStats}
+              onDelete={deletePath}
               onNode={(stop) => {
                 const point = nodeAt(desk, contact, stop);
                 if (point) showNode(point);
@@ -612,6 +627,7 @@ export function PathPanel() {
               disabled={!linked}
               className="h-11 min-w-0 flex-1 rounded-md border border-border bg-card px-3 text-sm outline-none placeholder:text-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               autoComplete="off"
+              autoCapitalize="none"
             />
             <Button
               type="submit"
@@ -626,6 +642,9 @@ export function PathPanel() {
         <Button variant="secondary" onClick={clearPath} disabled={!linked && !book.radioSlotId}>
           Clear stored path
         </Button>
+        <p className="text-xs text-pretty text-subtle">
+          Clears the path this radio holds for this contact. Other saved routes stay, and are tried before a flood.
+        </p>
         <Button onClick={flood} disabled={!linked}>
           Flood for a path
         </Button>

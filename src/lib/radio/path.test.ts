@@ -27,10 +27,19 @@ describe("contact path", () => {
     assert.deepEqual(decodePath(0, new Uint8Array(64)), []);
   });
 
-  it("trims a padded buffer whose length was the whole 64 bytes", () => {
+  it("reads a zero-hop path of wider hashes as direct, whatever stale bytes follow", () => {
     const path = new Uint8Array(64);
     path.set([0xa4, 0x90]);
-    assert.deepEqual(decodePath(64, path), ["a4", "90"]);
+    for (const len of [0x40, 0x80]) {
+      assert.equal(pathHopCount(len), 0);
+      assert.deepEqual(decodePath(len, path), []);
+    }
+  });
+
+  it("rejects lengths the firmware calls invalid", () => {
+    const path = new Uint8Array(64).fill(0xa4);
+    assert.deepEqual(decodePath(0xc1, path), []); // four-byte hashes are reserved
+    assert.deepEqual(decodePath(0x40 + 33, path), []); // 66 bytes do not fit
   });
 
   it("packs a path the radio can store", () => {

@@ -102,7 +102,7 @@ type MeshConnection = {
 type MeshModule = {
   Constants: {
     PushCodes: { SendConfirmed: number; PathUpdated: number; MsgWaiting: number; TraceData: number; Advert: number; NewAdvert: number };
-    ResponseCodes: { Sent: number; Err: number };
+    ResponseCodes: { Sent: number; Err: number; Contact: number };
   };
   WebSerialConnection: { open: () => Promise<MeshConnection> };
   WebBleConnection: { open: () => Promise<MeshConnection> };
@@ -117,8 +117,6 @@ export type RadioEvents = {
   onHeard?: (nodes: HeardNode[]) => void;
   /** SEND_CONFIRMED. The payload is only the ack hash. */
   onAck?: (crc: number) => void;
-  /** The contact's outbound path changed while a send may still be waiting. */
-  onPathHint?: (publicKeyHex: string) => void;
 };
 
 export type RepeaterHealth = {
@@ -147,7 +145,9 @@ let active: { connection: MeshConnection; contacts: MeshContact[]; constants: Me
 let events: RadioEvents | null = null;
 let pollTimer = 0;
 let inflight = 0;
-let pathQueued: string | null = null;
+/** Contacts whose new path is still to be read. Several can change while the radio is busy. */
+const pathsQueued = new Set<string>();
+const GET_CONTACT_BY_KEY = 30;
 let scopeMisses = 0;
 let inboxQueued = false;
 let inboxReady = false;
@@ -160,19 +160,19 @@ const guestTried = new Set<string>();
 const radioQueue: Array<{ grant: () => void; cancel: () => void }> = [];
 
 function noteIdle() {
-  if (inflight > 0 || pathQueued || radioQueue.length > 0) return;
+  if (inflight > 0 || pathsQueued.size > 0 || radioQueue.length > 0) return;
   for (const waiter of idleWaiters) waiter();
   idleWaiters.clear();
 }
 
 export function whenRadioIdle(): Promise<void> {
-  if (inflight === 0 && !pathQueued && radioQueue.length === 0) return Promise.resolve();
+  if (inflight === 0 && pathsQueued.size === 0 && radioQueue.length === 0) return Promise.resolve();
   return new Promise((resolve) => idleWaiters.add(resolve));
 }
 
 /** Take the radio before the caller awaits. Two callers that both check "idle" and then await will otherwise send at the same time. */
 function reserveRadio(): Promise<void> {
-  if (inflight === 0 && pathQueued == null && radioQueue.length === 0) {
+  if (inflight === 0 && pathsQueued.size === 0 && radioQueue.length === 0) {
     inflight += 1;
     return Promise.resolve();
   }
@@ -206,9 +206,9 @@ function withRadio<T>(work: () => Promise<T>): Promise<T> {
 function finishFlight() {
   inflight = Math.max(0, inflight - 1);
   if (inflight > 0) return;
-  if (pathQueued) {
-    const key = pathQueued;
-    pathQueued = null;
+  const [key] = pathsQueued;
+  if (key) {
+    pathsQueued.delete(key);
     void refreshPath(key);
     return;
   }
@@ -732,7 +732,6 @@ export async function openRadio(via: RadioVia, handlers: RadioEvents, restore = 
     const publicKey = (payload as { publicKey?: Uint8Array }).publicKey;
     if (!publicKey || !active) return;
     const hex = hexOf(publicKey);
-    events?.onPathHint?.(hex);
     void refreshPath(hex);
   });
   connection.on(mesh.Constants.PushCodes.SendConfirmed, (payload: unknown) => {
@@ -771,23 +770,60 @@ export async function openRadio(via: RadioVia, handlers: RadioEvents, restore = 
   return desk;
 }
 
+/** One contact, straight from the radio. Null when it does not answer or does not have it. */
+function readContact(connection: MeshConnection, constants: MeshModule["Constants"], publicKeyHex: string): Promise<MeshContact | null> {
+  return new Promise((resolve) => {
+    const finish = (contact: MeshContact | null) => {
+      window.clearTimeout(timer);
+      connection.off(constants.ResponseCodes.Contact, onContact);
+      connection.off(constants.ResponseCodes.Err, onErr);
+      resolve(contact);
+    };
+    const onContact = (payload: unknown) => {
+      const contact = payload as MeshContact;
+      if (hexOf(contact.publicKey).toLowerCase() === publicKeyHex) finish(contact);
+    };
+    const onErr = () => finish(null);
+    const timer = window.setTimeout(() => finish(null), 3000);
+    connection.on(constants.ResponseCodes.Contact, onContact);
+    connection.on(constants.ResponseCodes.Err, onErr);
+    const frame = new Uint8Array(33);
+    frame[0] = GET_CONTACT_BY_KEY;
+    frame.set(keyFromHex(publicKeyHex), 1);
+    void connection.sendToRadioFrame(frame).catch(() => finish(null));
+  });
+}
+
+/** Every contact, for firmware that cannot be asked for one. */
+function readContactFromList(connection: MeshConnection, publicKeyHex: string): Promise<MeshContact | null> {
+  return Promise.race([
+    connection.getContacts().then((contacts) => contacts.find((item) => hexOf(item.publicKey).toLowerCase() === publicKeyHex) ?? null),
+    new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 12000)),
+  ]);
+}
+
 async function refreshPath(publicKeyHex: string) {
   const current = active;
   if (!current) return;
+  const key = publicKeyHex.toLowerCase();
+  // The radio changed this path itself, so what we last wrote no longer says what it holds.
+  staged.delete(key);
   if (inflight > 0) {
-    pathQueued = publicKeyHex;
+    pathsQueued.add(key);
     return;
   }
   inflight += 1;
   try {
-    const contacts = await current.connection.getContacts();
-    current.contacts = contacts;
-    const contact = contacts.find((item) => hexOf(item.publicKey).toLowerCase() === publicKeyHex.toLowerCase());
-    if (!contact) return;
-    const hops = pathHopCount(contact.outPathLen) === 0 ? [] : hopsFrom(contact, contacts);
-    if (pathHopCount(contact.outPathLen) == null) return;
-    staged.set(publicKeyHex.toLowerCase(), pathMark(hops, "path"));
-    events?.onReturn(publicKeyHex, hops);
+    const contact = (await readContact(current.connection, current.constants, key)) ?? (await readContactFromList(current.connection, key));
+    if (!contact || active !== current) return;
+    const index = current.contacts.findIndex((item) => hexOf(item.publicKey).toLowerCase() === key);
+    if (index >= 0) current.contacts[index] = contact;
+    else current.contacts.push(contact);
+    const count = pathHopCount(contact.outPathLen);
+    if (count == null) return;
+    const hops = count === 0 ? [] : hopsFrom(contact, current.contacts);
+    staged.set(key, pathMark(hops, "path"));
+    events?.onReturn(key, hops);
   } catch {
     // The path is still on the radio. The next return will read it.
   } finally {
@@ -899,6 +935,7 @@ export async function closeRadio() {
   stopPoll();
   inboxReady = false;
   staged.clear();
+  pathsQueued.clear();
   guestTried.clear();
   const waiting = radioQueue.splice(0);
   for (const waiter of waiting) waiter.cancel();
@@ -1167,11 +1204,13 @@ async function stageLocked(publicKeyHex: string, hops: Hop[], mode: "path" | "fl
   const mark = pathMark(hops, mode);
   const current = active;
   if (!current) throw new Error("Radio not linked");
-  if (staged.get(key) === mark) return;
+  // A flood always resets. If a path change was missed, the mark is wrong and the text would go direct.
+  if (mode === "path" && staged.get(key) === mark) return;
   const contact = current.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key);
   if (!contact) throw new Error("That contact is not on the radio");
   if (mode === "flood") {
-    await current.connection.resetPath(contact.publicKey);
+    staged.delete(key);
+    await answered(current.connection.resetPath(contact.publicKey), "The radio did not clear its path.");
     contact.outPathLen = 0xff;
   } else if (hops.length === 0) {
     const packed = packPath([], true);
@@ -1206,14 +1245,13 @@ async function stageLocked(publicKeyHex: string, hops: Hop[], mode: "path" | "fl
   staged.set(key, mark);
 }
 
-export async function stageContactPath(publicKeyHex: string, hops: Hop[], mode: "path" | "flood" = "path"): Promise<void> {
+export async function stageContactPath(publicKeyHex: string, hops: Hop[]): Promise<void> {
   const key = publicKeyHex.toLowerCase();
-  const mark = pathMark(hops, mode);
-  if (staged.get(key) === mark) return;
+  if (staged.get(key) === pathMark(hops, "path")) return;
   if (!active) throw new Error("Radio not linked");
   if (!active.contacts.some((item) => hexOf(item.publicKey).toLowerCase() === key)) throw new Error("That contact is not on the radio");
   await withRadio(async () => {
-    await stageLocked(publicKeyHex, hops, mode);
+    await stageLocked(publicKeyHex, hops, "path");
   });
 }
 
@@ -1331,8 +1369,24 @@ export async function traceRoute(outbound: string[]): Promise<TraceOutcome> {
 }
 
 export async function clearContactPath(publicKeyHex: string): Promise<void> {
-  // Length 0 is a zero-hop send. Unknown (0xFF) is what the firmware floods.
-  await stageContactPath(publicKeyHex, [], "flood");
+  const key = publicKeyHex.toLowerCase();
+  if (!active) throw new Error("Radio not linked");
+  await withRadio(async () => {
+    const current = active;
+    if (!current) throw new Error("Radio not linked");
+    const known = current.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key);
+    if (!known) throw new Error("That contact is not on the radio");
+    // Always ask. What we last staged can be wrong if a path change was missed.
+    staged.delete(key);
+    await answered(current.connection.resetPath(known.publicKey), "The radio did not clear its path.");
+    const contact = (await readContact(current.connection, current.constants, key)) ?? (await readContactFromList(current.connection, key).catch(() => null));
+    if (!contact) throw new Error("The radio took the reset, but its path could not be checked.");
+    known.outPathLen = contact.outPathLen;
+    known.outPath = contact.outPath;
+    // Length 0 is a zero-hop send. Unknown (0xFF) is what the firmware floods.
+    if (pathHopCount(contact.outPathLen) != null) throw new Error("The radio still has a path for this contact.");
+    staged.set(key, pathMark([], "flood"));
+  });
 }
 
 export async function floodContact(publicKeyHex: string): Promise<void> {
@@ -1346,27 +1400,16 @@ export async function floodContact(publicKeyHex: string): Promise<void> {
   }
   if (!contact) throw new Error("That contact is not on the radio");
   const known = contact;
-  try {
-    await withRadio(async () => {
-      if (!active) throw new Error("Radio not linked");
-      const live = active.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key) ?? known;
-      // Reset and send under one lock. A zero-hop path here would probe direct, not flood.
-      if (pathHopCount(live.outPathLen) != null) {
-        await active.connection.resetPath(live.publicKey);
-        live.outPathLen = 0xff;
-      }
-      staged.set(key, pathMark([], "flood"));
-      await Promise.race([
-        active.connection.sendTextMessage(live.publicKey, "."),
-        new Promise((_, reject) => {
-          window.setTimeout(() => reject(new Error("The radio did not send the flood.")), 8000);
-        }),
-      ]);
-    });
-  } catch (error) {
-    if (error instanceof Error && error.message === "The radio did not send the flood.") throw error;
-    if (error instanceof Error && error.message === "Radio not linked") throw error;
-    if (error instanceof Error && error.message === "That contact is not on the radio") throw error;
-    throw new Error("The radio did not send the flood.");
-  }
+  await withRadio(async () => {
+    if (!active) throw new Error("Radio not linked");
+    const { connection, contacts } = active;
+    const live = contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key) ?? known;
+    // Reset and send under one lock. Always reset: a path the app missed would send this probe direct.
+    staged.delete(key);
+    await answered(connection.resetPath(live.publicKey), "The radio did not clear its path, so no flood was sent.");
+    live.outPathLen = 0xff;
+    const sent = (await answered(connection.sendTextMessage(live.publicKey, "."), "The radio did not send the flood.")) as { result?: number } | undefined;
+    if (sent?.result !== 1) throw new Error("The radio sent this along a stored path instead of flooding.");
+    staged.set(key, pathMark([], "flood"));
+  });
 }

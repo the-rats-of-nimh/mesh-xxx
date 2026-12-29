@@ -12,11 +12,6 @@ function micro(view: DataView, offset: number): { lat: number; lon: number } | n
   return pair(view.getInt32(offset, true) / 1_000_000, view.getInt32(offset + 4, true) / 1_000_000);
 }
 
-function floats(view: DataView, offset: number): { lat: number; lon: number } | null {
-  if (offset < 0 || offset + 8 > view.byteLength) return null;
-  return pair(view.getFloat32(offset, true), view.getFloat32(offset + 4, true));
-}
-
 function publicKeyOf(frame: Uint8Array): string | undefined {
   if (frame.length < 36) return undefined;
   const key = [...frame.subarray(4, 36)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -33,14 +28,8 @@ function readName(frame: Uint8Array): string {
 /** Pinned advert position from a SELF_INFO frame. Not a GPS fix. */
 export function parseSelfFrame(frame: Uint8Array): RadioSelf {
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  // Current firmware: lat/lon immediately after the 32-byte key (offset 36).
-  // Older frames left 12 reserved bytes there and stored the pin after them.
-  const found =
-    micro(view, 36) ??
-    floats(view, 36) ??
-    micro(view, 48) ??
-    floats(view, 48) ??
-    null;
+  // Lat/lon in millionths of a degree, right after the 32-byte key. Offset 48 is the frequency and bandwidth.
+  const found = micro(view, 36);
   return {
     name: readName(frame),
     lat: found?.lat ?? null,

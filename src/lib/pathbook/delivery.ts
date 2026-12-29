@@ -1,22 +1,28 @@
 import { lineUp } from "./book.ts";
-import { isOpen } from "./regions.ts";
-import type { Book, Repeater } from "./types.ts";
+import type { Book, DeliveryStep } from "./types.ts";
 
-/** The air format stores the attempt in two bits, so a fifth try is not a new packet. */
-export const RETRY_BUDGET = 4;
+export type { DeliveryStep } from "./types.ts";
 
-export type DeliveryStep = { kind: "direct"; pathId: string; attempt: number } | { kind: "flood"; attempt: number };
+/**
+ * The attempt has two bits in every firmware, so a text gets at most four distinct packets.
+ * Repeating a number repeats the packet, and every node that already handled it drops it as a duplicate.
+ * Two are direct. An ack returns over the contact's own path to us, and only a flood repairs that path,
+ * so more direct tries would mostly delay the repair.
+ */
+export const DIRECT_BUDGET = 2;
 
-/** Tries the book from the top. Locked slots stay put. At most four tries, then one flood. */
-export function deliveryPlan(book: Book, repeaters: Repeater[], region: string, budget = RETRY_BUDGET): DeliveryStep[] {
-  const cap = Math.min(RETRY_BUDGET, Math.max(0, Math.floor(budget)));
-  const open = lineUp(book.candidates, book.queue).filter((candidate) => isOpen(candidate, repeaters, region));
-  if (open.length === 0 || cap === 0) return [{ kind: "flood", attempt: 0 }];
+/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most two tries, then one flood. An empty book floods up to twice. */
+export function deliveryPlan(book: Book, budget = DIRECT_BUDGET): DeliveryStep[] {
+  const cap = Math.min(DIRECT_BUDGET, Math.max(0, Math.floor(budget)));
+  const open = lineUp(book.candidates, book.queue);
+  // With nothing stored, a lost flood or a lost reply would otherwise end the message after one try.
+  if (open.length === 0) return [{ kind: "flood", attempt: 0 }, { kind: "flood", attempt: 1 }];
+  if (cap === 0) return [{ kind: "flood", attempt: 0 }];
   const directs: DeliveryStep[] = [];
   for (let attempt = 0; attempt < cap; attempt += 1) {
     const path = open[attempt % open.length];
     if (!path) break;
     directs.push({ kind: "direct", pathId: path.id, attempt });
   }
-  return [...directs, { kind: "flood", attempt: cap < RETRY_BUDGET ? cap : 0 }];
+  return [...directs, { kind: "flood", attempt: directs.length }];
 }

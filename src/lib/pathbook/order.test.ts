@@ -11,7 +11,7 @@ function path(id: string, scoreBias: number): Candidate {
     attempts: scoreBias,
     acks: scoreBias,
     lastResult: scoreBias > 0 ? "acked" : "timeout",
-    lastTriedAt: 1,
+    lastTriedAt: Date.now(),
   };
 }
 
@@ -53,12 +53,12 @@ describe("path order", () => {
       attempts,
       acks,
       lastResult,
-      lastTriedAt: lastResult === "untried" ? null : 1,
+      lastTriedAt: lastResult === "untried" ? null : Date.now(),
     });
-    const kept = [row("a", 2, 3, 5, "timeout"), row("b", 2, 2, 5, "acked"), row("c", 2, 16, 47, "timeout"), row("d", 3, 3, 19, "timeout")];
-    const arrived = row("e", 3, 0, 0, "untried");
+    const kept = [row("a", 2, 9, 9, "acked"), row("b", 2, 8, 8, "acked"), row("c", 2, 0, 9, "timeout")];
+    const arrived = row("e", 2, 0, 0, "untried");
     const lined = lineUp([...kept, arrived], kept.map((candidate) => candidate.id));
-    assert.deepEqual(lined.map((candidate) => candidate.id), ["a", "b", "c", "e", "d"]);
+    assert.deepEqual(lined.map((candidate) => candidate.id), ["a", "b", "e", "c"]);
   });
 
   it("drops an unlocked path back into rank after a result", () => {

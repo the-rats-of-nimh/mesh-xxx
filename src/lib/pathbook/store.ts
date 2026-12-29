@@ -6,16 +6,16 @@ import { paintRepeaters, storeTrace, type SnrReading } from "./trace.ts";
 import { pairKey, type Place } from "./los.ts";
 import { loadSight } from "./sight.ts";
 import { ackDeadline } from "../radio/ack.ts";
-import { applyAttempt, commitPath, dropRadioPath, PATH_LIMIT, pathIdFor, placePath, lineUp, rank, recordReturn, resetAckStats, reviseAck, setLocked } from "./book.ts";
+import { playChime } from "./chime.ts";
+import { applyAttempt, commitPath, dropRadioPath, findCandidate, firstTry, PATH_LIMIT, pathIdFor, placePath, rank, recordReturn, reflowBook, removePath, resetAckStats, reviseAck, setLocked, tryNext } from "./book.ts";
 import { hopDelays, segmentCount } from "./colors.ts";
-import { ackTarget, afterMiss, markAccepted, nextQueued, nextSenderTimestamp, planStep, settleStored, TABLE_FULL_WAIT_MS } from "./outbox.ts";
-import { blockedBy, isOpen, releaseBlocked, tryNextOpen } from "./regions.ts";
+import { ackTarget, afterMiss, findAcked, markAccepted, markAcked, markMissed, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored, TABLE_FULL_WAIT_MS } from "./outbox.ts";
 import { archiveRadio, clearVault, mergeRadioDesk, storedRadio } from "./radios.ts";
 import { absorbNodes } from "../radio/adopt.ts";
 import { describeRadio } from "../radio/self.ts";
 import { cleanSetup, setupVerdict, type RadioSetup, type SetupDraft } from "../radio/setup.ts";
 import type { NodeFocus } from "./geo.ts";
-import type { Book, ChatMessage, Contact, DeskFile, Hop, Repeater, RouteTrace, TraceAttempt, TraceHop } from "./types.ts";
+import type { Book, ChatMessage, Contact, DeskFile, Hop, Repeater, RouteTrace, SentTry, TraceAttempt, TraceHop } from "./types.ts";
 
 export type RadioStatus = {
   phase: "idle" | "opening" | "linked" | "failed";
@@ -50,8 +50,7 @@ function isBook(value: unknown): value is Book {
     (candidate) =>
       candidate &&
       typeof candidate.id === "string" &&
-      Array.isArray(candidate.hops) &&
-      candidate.hops.length > 0,
+      Array.isArray(candidate.hops),
   );
 }
 
@@ -183,6 +182,12 @@ function keptDesk(desk: DeskFile): DeskFile {
   };
 }
 
+/** Scores fade while the app is closed, so a saved order can be out of date. Locked paths keep their place. */
+function rerank(desk: DeskFile): DeskFile {
+  const books = Object.fromEntries(Object.entries(desk.books).map(([id, book]) => [id, reflowBook(book)]));
+  return { ...desk, books };
+}
+
 function readDesk(): DeskFile | null {
   if (typeof window === "undefined") return null;
   try {
@@ -190,7 +195,7 @@ function readDesk(): DeskFile | null {
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!isDesk(parsed)) return null;
-    return normalize(keptDesk(backfillLog(restoreHistory(settleDesk(parsed)))));
+    return rerank(normalize(keptDesk(backfillLog(restoreHistory(settleDesk(parsed))))));
   } catch {
     return null;
   }
@@ -201,14 +206,6 @@ function writeDesk(desk: DeskFile) {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(desk));
   rememberHistory(desk);
   archiveRadio(desk);
-}
-
-function retarget(desk: DeskFile): DeskFile {
-  const books: Record<string, Book> = {};
-  for (const [id, book] of Object.entries(desk.books)) {
-    books[id] = releaseBlocked(book, desk.repeaters, desk.trafficRegion);
-  }
-  return { ...desk, books };
 }
 
 function withActive(desk: DeskFile, book: Book): DeskFile {
@@ -266,11 +263,10 @@ function scheduleSight(get: () => DeskState, set: (partial: Partial<DeskState>) 
   });
 }
 
-function withNext(book: Book, repeaters: DeskFile["repeaters"], region: string): Book {
-  const open = releaseBlocked(book, repeaters, region);
-  if (open.committedId) return open;
-  const next = rank(open.candidates).find((candidate) => isOpen(candidate, repeaters, region)) ?? open.candidates[0];
-  return next ? { ...open, committedId: next.id } : open;
+function withNext(book: Book): Book {
+  if (book.committedId) return book;
+  const next = rank(book.candidates)[0];
+  return next ? { ...book, committedId: next.id } : book;
 }
 
 type DeskState = {
@@ -282,6 +278,8 @@ type DeskState = {
   placing: "you" | "contact" | null;
   tracing: boolean;
   radio: RadioStatus;
+  /** Favorites with a message that has not been opened. */
+  unread: string[];
   ready: boolean;
   generation: number;
   hydrate: () => void;
@@ -290,6 +288,7 @@ type DeskState = {
   placeCandidate: (id: string, position: number) => void;
   togglePathLock: (id: string) => void;
   resetPathStats: (id: string) => void;
+  deletePath: (id: string) => void;
   setMode: (mode: "contacts" | "traces" | "repeaters") => void;
   selectRepeater: (id: string) => void;
   addManual: (kind: "contact" | "repeater", rawKey: string, favorite: boolean) => boolean;
@@ -391,13 +390,18 @@ function arm(get: () => DeskState, set: (partial: Partial<DeskState>) => void, p
   }
 }
 
+/** Whether this contact's messages are the ones on screen. */
+function threadOpen(desk: DeskFile, contactId: string): boolean {
+  return (desk.mode ?? "contacts") === "contacts" && desk.activeId === contactId;
+}
+
 function syncLead(get: () => DeskState) {
   const desk = get().desk;
   if (!radioIsOpen() || desk.source !== "radio") return;
   const person = desk.contacts.find((item) => item.id === desk.activeId);
   const book = person ? desk.books[person.id] : null;
   if (!person?.publicKey || !book) return;
-  const lead = lineUp(book.candidates, book.queue).find((candidate) => isOpen(candidate, desk.repeaters, desk.trafficRegion));
+  const lead = firstTry(book);
   if (!lead) return;
   void stageContactPath(person.publicKey, lead.hops).catch(() => undefined);
 }
@@ -442,7 +446,7 @@ function restoreContact(get: () => DeskState, contactId: string) {
   const book = person ? desk.books[person.id] : null;
   if (!person?.publicKey || !book) return;
   if (book.messages.some((message) => message.from === "me" && message.result === "queued")) return;
-  const lead = lineUp(book.candidates, book.queue).find((candidate) => isOpen(candidate, desk.repeaters, desk.trafficRegion));
+  const lead = firstTry(book);
   if (!lead) return;
   void stageContactPath(person.publicKey, lead.hops).catch(() => undefined);
 }
@@ -483,10 +487,9 @@ function dropInFlight(get: () => DeskState, set: (partial: Partial<DeskState>) =
       }
       if (message.result !== "pending") return message;
       bookChanged = true;
-      if (message.route === "direct" && message.pathId && !message.radioFlooded) {
-        next = applyAttempt(next, message.pathId, "timeout", Date.now());
-      }
-      return { ...message, result: "timeout" as const, ackCrc: undefined, ackUntil: undefined, sending: undefined };
+      const scored = message.route === "direct" && message.pathId != null && !message.radioFlooded;
+      if (scored && message.pathId) next = applyAttempt(next, message.pathId, "timeout", Date.now());
+      return { ...message, tries: scored ? markMissed(message.tries) : message.tries, result: "timeout" as const, ackCrc: undefined, ackUntil: undefined, sending: undefined };
     });
     if (!bookChanged) continue;
     books[contactId] = { ...next, messages };
@@ -495,13 +498,13 @@ function dropInFlight(get: () => DeskState, set: (partial: Partial<DeskState>) =
   if (changed) set({ desk: { ...get().desk, books }, playback: null });
 }
 
-function scoreMiss(book: Book, message: ChatMessage, next: ChatMessage, repeaters: DeskFile["repeaters"], region: string): Book {
+function scoreMiss(book: Book, message: ChatMessage, next: ChatMessage): Book {
   let scored = book;
   if (message.route === "direct" && message.pathId && !message.radioFlooded && next.result === "queued") {
     scored = applyAttempt(book, message.pathId, "timeout", Date.now());
   }
   if (next.result === "flooded" && message.route === "flood") {
-    const best = rank(scored.candidates).find((candidate) => isOpen(candidate, repeaters, region));
+    const best = rank(scored.candidates)[0];
     scored = { ...scored, committedId: best?.id ?? null };
   }
   return scored;
@@ -513,12 +516,12 @@ function miss(get: () => DeskState, set: (partial: Partial<DeskState>) => void, 
   const book = desk.books[contactId];
   const message = book?.messages.find((item) => item.id === messageId);
   if (!book || !message || message.result !== "pending") return;
-  const planned = planStep(book, desk.repeaters, desk.trafficRegion, message.sentCount ?? 0);
+  const planned = planStep(planFor(message, book), message.sentCount ?? 0);
   const now = Date.now();
   const finished = afterMiss(message, radioIsOpen() ? (planned?.step ?? null) : null, now);
   putMessage(get, set, contactId, messageId, () => ({
     message: finished,
-    book: scoreMiss(book, message, finished, desk.repeaters, desk.trafficRegion),
+    book: scoreMiss(book, message, finished),
   }));
   if (message.radioFlooded && finished.result === "flooded") {
     const radio = get().radio;
@@ -536,26 +539,21 @@ function waitForPath(): Promise<void> {
       await new Promise((resolve) => window.setTimeout(resolve, 0));
       await whenRadioIdle();
     })(),
-    new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
   ]);
 }
 
-function credit(book: Book, message: ChatMessage, learnedId: string | null, now: number): { book: Book; pathId: string | null } {
-  const target = ackTarget(message, learnedId, book.candidates.length);
-  if (target.kind === "new-direct") {
-    const recorded = recordReturn(book, [], now);
-    const id = pathIdFor([]);
-    return { book: commitPath(applyAttempt(recorded, id, "acked", now), id), pathId: id };
-  }
+function credit(book: Book, message: ChatMessage, tried: SentTry, learnedId: string | null, now: number, commit = true): { book: Book; pathId: string | null } {
+  const target = ackTarget(tried, learnedId);
   if (target.kind === "path") {
     const scored = target.revise ? reviseAck(book, target.pathId, now) : applyAttempt(book, target.pathId, "acked", now);
-    return { book: commitPath(scored, target.pathId), pathId: target.pathId };
+    return { book: commit ? commitPath(scored, target.pathId) : scored, pathId: target.pathId };
   }
-  return { book, pathId: message.pathId };
+  return { book, pathId: tried.route === "direct" ? tried.pathId : message.route === "flood" ? message.pathId : null };
 }
 
-function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => void, contactId: string, message: ChatMessage) {
-  if (message.result !== "pending" || settling.has(message.id)) return;
+function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => void, contactId: string, message: ChatMessage, tried: SentTry) {
+  if (message.result === "acked" || settling.has(message.id)) return;
   settling.add(message.id);
   const timer = ackTimers.get(message.id);
   if (timer) {
@@ -563,22 +561,24 @@ function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => vo
     ackTimers.delete(message.id);
   }
   const epoch = linkEpoch;
+  const ackedAt = Date.now();
   void (async () => {
-    await waitForPath();
+    // Only a flood ack arrives with a new path to read back.
+    if (tried.route === "flood") await waitForPath();
     if (epoch !== linkEpoch) {
       settling.delete(message.id);
       return;
     }
     const book = get().desk.books[contactId];
     const live = book?.messages.find((item) => item.id === message.id);
-    if (!book || !live || live.result !== "pending") {
+    if (!book || !live || live.result === "acked") {
       settling.delete(message.id);
       return;
     }
     const now = Date.now();
-    const credited = credit(book, live, learnedSince(book, live.sentAt), now);
+    const credited = credit(book, live, tried, learnedSince(book, tried.sentAt), now);
     putMessage(get, set, contactId, message.id, () => ({
-      message: { ...live, result: "acked", pathId: credited.pathId, ackCrc: undefined, ackUntil: undefined, sending: undefined },
+      message: { ...live, result: "acked", tries: markAcked(live.tries, tried.ackCrc, ackedAt), pathId: credited.pathId, ackCrc: undefined, ackUntil: undefined, sending: undefined },
       book: credited.book,
     }));
     if (get().playback?.messageId === message.id) set({ playback: null });
@@ -590,27 +590,19 @@ function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => vo
 }
 
 function onAck(get: () => DeskState, set: (partial: Partial<DeskState>) => void, crc: number) {
-  const want = crc >>> 0;
-  for (const [contactId, book] of Object.entries(get().desk.books)) {
-    for (const message of book.messages) {
-      if (message.result !== "pending" || message.ackCrc == null || (message.ackCrc >>> 0) !== want) continue;
-      beginAck(get, set, contactId, message);
-      return;
-    }
+  const hit = findAcked(get().desk, crc);
+  if (!hit) return;
+  const { contactId, message, tried } = hit;
+  if (message.result !== "acked") {
+    beginAck(get, set, contactId, message, tried);
+    return;
   }
-}
-
-function onPathHint(get: () => DeskState, set: (partial: Partial<DeskState>) => void, publicKeyHex: string) {
-  const key = publicKeyHex.toLowerCase();
-  const contact = get().desk.contacts.find((item) => item.publicKey?.toLowerCase() === key);
-  const book = contact ? get().desk.books[contact.id] : null;
-  if (!contact || !book) return;
-  const pending = book.messages
-    .filter((message) => message.from === "me" && message.result === "pending" && !settling.has(message.id))
-    .sort((a, b) => (a.sentAt ?? a.at) - (b.sentAt ?? b.at));
-  const message = pending[0];
-  if (!message) return;
-  beginAck(get, set, contact.id, message);
+  // Another try already delivered this text. The ack still shows that this try's path works.
+  const now = Date.now();
+  putMessage(get, set, contactId, message.id, (live, book) => ({
+    message: { ...live, tries: markAcked(live.tries, tried.ackCrc, now) },
+    book: tried.route === "direct" ? credit(book, live, tried, null, now, false).book : book,
+  }));
 }
 
 function pauseForRoom(get: () => DeskState, set: (partial: Partial<DeskState>) => void) {
@@ -633,13 +625,15 @@ async function sendOne(
   const book = desk.books[contactId];
   const message = book?.messages.find((item) => item.id === messageId);
   if (!person?.publicKey || !book || !message || message.result !== "queued") return "next";
-  const planned = planStep(book, desk.repeaters, desk.trafficRegion, message.sentCount ?? 0);
+  const plan = planFor(message, book);
+  const planned = planStep(plan, message.sentCount ?? 0);
   if (!planned) {
     putMessage(get, set, contactId, messageId, () => ({ message: { ...message, result: "timeout", sending: undefined } }));
     return "next";
   }
   const pathId = planned.step.kind === "direct" ? planned.step.pathId : null;
-  const path = pathId ? book.candidates.find((candidate) => candidate.id === pathId) ?? null : null;
+  // The plan can outlive a route that has since been removed. That step is skipped.
+  const path = findCandidate(book, pathId);
   if (planned.step.kind === "direct" && !path) {
     putMessage(get, set, contactId, messageId, () => ({
       message: { ...message, sentCount: (message.sentCount ?? 0) + 1, sending: undefined },
@@ -703,11 +697,15 @@ async function sendOne(
     attempt: planned.step.attempt,
     route,
     ackCrc: accepted.ackCrc ?? undefined,
-    ackUntil: sentAt + ackDeadline(accepted.estTimeout, path?.hops.length ?? 0),
+    ackUntil: sentAt + ackDeadline(accepted.estTimeout, path?.hops.length ?? 0, accepted.flooded || route === "flood"),
     sentAt,
     radioFlooded,
+    plan,
   });
   putMessage(get, set, contactId, messageId, () => ({ message: pending }));
+  if (route === "flood" && !accepted.flooded) {
+    set({ radio: { ...get().radio, message: "The radio sent this along a stored path instead of flooding." } });
+  }
   if (typeof pending.ackUntil === "number") armAck(get, set, contactId, messageId, pending.ackUntil, epoch);
   restoreContact(get, contactId);
   return "next";
@@ -754,6 +752,7 @@ export const useDesk = create<DeskState>((set, get) => ({
   fitToken: 0,
   placing: null,
   tracing: false,
+  unread: [],
   radio: idleRadio,
   ready: false,
   generation: 0,
@@ -771,7 +770,7 @@ export const useDesk = create<DeskState>((set, get) => ({
     clearVisuals();
     const books = { ...desk.books };
     const next = books[id];
-    if (next) books[id] = withNext(next, desk.repeaters, desk.trafficRegion);
+    if (next) books[id] = withNext(next);
     set({
       playback: null,
       viewedId: null,
@@ -835,12 +834,11 @@ export const useDesk = create<DeskState>((set, get) => ({
     const { desk } = get();
     const book = desk.books[desk.activeId];
     if (!book) return;
-    const open = releaseBlocked(book, desk.repeaters, desk.trafficRegion);
     set({
       viewedId: null,
       focus: null,
       fitToken: get().fitToken + 1,
-      desk: withActive(desk, tryNextOpen(open, desk.repeaters, desk.trafficRegion)),
+      desk: withActive(desk, tryNext(book)),
     });
   },
   selectPath: (id: string) => {
@@ -870,6 +868,24 @@ export const useDesk = create<DeskState>((set, get) => ({
     if (!book?.candidates.some((candidate) => candidate.id === id)) return;
     set({ desk: withActive(desk, resetAckStats(book, id)) });
     syncLead(get);
+  },
+  deletePath: (id) => {
+    const desk = get().desk;
+    const book = desk.books[desk.activeId];
+    if (!book?.candidates.some((candidate) => candidate.id === id)) return;
+    const next = removePath(book, id);
+    set({ desk: withActive(desk, next), viewedId: get().viewedId === id ? null : get().viewedId });
+    if (next.candidates.length > 0) {
+      syncLead(get);
+      return;
+    }
+    // The radio keeps its own copy of the last path, and would hand it back on the next link.
+    const person = desk.contacts.find((item) => item.id === desk.activeId);
+    if (!person?.publicKey || !radioIsOpen()) return;
+    void clearContactPath(person.publicKey).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "The radio kept its path.";
+      set({ radio: { ...get().radio, message } });
+    });
   },
   setMode: (mode) => {
     const desk = get().desk;
@@ -1178,8 +1194,6 @@ export const useDesk = create<DeskState>((set, get) => ({
     const { desk } = get();
     const book = desk.books[desk.activeId];
     if (!book) return;
-    const candidate = book.candidates.find((item) => item.id === id);
-    if (!candidate || blockedBy(candidate.hops, desk.repeaters, desk.trafficRegion)) return;
     set({ desk: withActive(desk, commitPath(book, id)) });
   },
   toggleOutside: () => {
@@ -1191,7 +1205,7 @@ export const useDesk = create<DeskState>((set, get) => ({
       .then((region) => {
         const current = get();
         set({
-          desk: retarget({ ...current.desk, trafficRegion: region }),
+          desk: { ...current.desk, trafficRegion: region },
           radio: { ...current.radio, message: `Region is ${region}.` },
         });
       })
@@ -1205,12 +1219,29 @@ export const useDesk = create<DeskState>((set, get) => ({
     const person = desk.contacts.find((item) => item.id === desk.activeId);
     const book = desk.books[desk.activeId];
     if (!book) return;
-    set({ desk: withActive(desk, dropRadioPath(book)) });
-    if (!person?.publicKey || !radioIsOpen()) return;
-    void clearContactPath(person.publicKey).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : "The radio kept its path.";
-      set({ radio: { ...get().radio, message } });
-    });
+    if (!person?.publicKey || !radioIsOpen()) {
+      set({
+        desk: withActive(desk, dropRadioPath(book)),
+        radio: { ...get().radio, message: "Path removed here. The radio is not linked, so it keeps its copy." },
+      });
+      return;
+    }
+    const slot = book.radioSlotId;
+    set({ radio: { ...get().radio, message: "Clearing the radio's path." } });
+    void clearContactPath(person.publicKey)
+      .then(() => {
+        const now = get().desk;
+        const live = now.books[person.id];
+        // A path that came back while clearing is new, so it stays.
+        const books = live && live.radioSlotId === slot ? { ...now.books, [person.id]: dropRadioPath(live) } : now.books;
+        const kept = books[person.id]?.candidates.length ?? 0;
+        const rest = kept === 0 ? "The next message floods." : `${kept} saved route${kept === 1 ? " is" : "s are"} still tried first.`;
+        set({ desk: { ...now, books }, radio: { ...get().radio, message: `Path cleared for ${person.name}. ${rest}` } });
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : "The radio kept its path.";
+        set({ radio: { ...get().radio, message } });
+      });
   },
   flood: () => {
     const desk = get().desk;
@@ -1284,7 +1315,6 @@ export const useDesk = create<DeskState>((set, get) => ({
         set({ radio: { phase: "idle", via: null, message: "The radio disconnected." } });
       },
       onAck: (crc) => onAck(get, set, crc),
-      onPathHint: (publicKey) => onPathHint(get, set, publicKey),
       onReturn: (publicKey, hops) => {
         set((state) => {
           const desk = state.desk;
@@ -1312,7 +1342,7 @@ export const useDesk = create<DeskState>((set, get) => ({
         const desk = get().desk;
         const next = name ?? "";
         if (desk.trafficRegion === next) return;
-        set({ desk: retarget({ ...desk, trafficRegion: next }) });
+        set({ desk: { ...desk, trafficRegion: next } });
       },
       onText: (prefix, text, at) => {
         const desk = get().desk;
@@ -1335,6 +1365,15 @@ export const useDesk = create<DeskState>((set, get) => ({
             books: { ...desk.books, [contact.id]: { ...book, messages: [...book.messages, message].sort((a, b) => a.at - b.at) } },
           },
         });
+        if (contact.favorite !== true) return;
+        const open = threadOpen(get().desk, contact.id);
+        if (open && (typeof document === "undefined" || !document.hidden)) return;
+        const unread = get().unread;
+        set({
+          unread: open || unread.includes(contact.id) ? unread : [...unread, contact.id],
+          radio: { ...get().radio, message: `New message from ${contact.manualName || contact.name}.` },
+        });
+        void playChime();
       },
       onTrace: (readings: SnrReading[]) => {
         if (readings.length === 0) return;
@@ -1359,11 +1398,13 @@ export const useDesk = create<DeskState>((set, get) => ({
         if (leaving.source === "radio") archiveRadio(leaving);
         const key = incoming.self?.publicKey;
         const saved = key ? storedRadio(key) : null;
-        const desk = restoreHistory(
-          mergeRadioDesk(saved, incoming, {
-            user: leaving.user ?? saved?.user,
-            useRadioLocation: leaving.useRadioLocation,
-          }),
+        const desk = rerank(
+          restoreHistory(
+            mergeRadioDesk(saved, incoming, {
+              user: leaving.user ?? saved?.user,
+              useRadioLocation: leaving.useRadioLocation,
+            }),
+          ),
         );
         const expected = pendingSetup;
         pendingSetup = null;
@@ -1440,7 +1481,7 @@ export const useDesk = create<DeskState>((set, get) => ({
     clearVault();
     forgetHistory();
     forgetRadio();
-    set({ desk: emptyDesk(), playback: null, radio: idleRadio, generation: get().generation + 1 });
+    set({ desk: emptyDesk(), playback: null, unread: [], radio: idleRadio, generation: get().generation + 1 });
   },
 }));
 
@@ -1453,4 +1494,10 @@ export function useActiveBook(): Book {
 useDesk.subscribe((state, previous) => {
   if (!state.ready) return;
   if (state.desk !== previous.desk) writeDesk(state.desk);
+});
+
+// However a contact comes to be open, its messages are now read.
+useDesk.subscribe((state) => {
+  if (!state.unread.some((id) => threadOpen(state.desk, id))) return;
+  useDesk.setState({ unread: state.unread.filter((id) => !threadOpen(state.desk, id)) });
 });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { normalizeRegion, parseScopeFrame, regionTransportKey, scopeCommand } from "./scope.ts";
 
@@ -13,7 +14,7 @@ describe("radio region", () => {
   it("reads the name the radio stored", () => {
     const parsed = parseScopeFrame(named("#IMW"));
     assert.equal(parsed.handled, true);
-    if (parsed.handled) assert.equal(parsed.name, "imw");
+    if (parsed.handled) assert.equal(parsed.name, "IMW");
   });
 
   it("treats a short frame as no region", () => {
@@ -27,11 +28,14 @@ describe("radio region", () => {
   });
 
   it("builds a set command whose key is the first 16 bytes of the region hash", async () => {
-    assert.equal(normalizeRegion("  #Imw "), "imw");
+    assert.equal(normalizeRegion("  #imw "), "imw");
     const key = await regionTransportKey("imw");
     assert.equal(key.length, 16);
     const again = await regionTransportKey("#imw");
     assert.deepEqual(key, again);
+    assert.deepEqual([...key], [...createHash("sha256").update("#imw").digest().subarray(0, 16)]);
+    // The firmware hashes the name as written, so case picks a different region.
+    assert.notDeepEqual(await regionTransportKey("IMW"), key);
     const command = scopeCommand("imw", key);
     assert.equal(command[0], 0x3f);
     assert.equal(command[1], "i".charCodeAt(0));
