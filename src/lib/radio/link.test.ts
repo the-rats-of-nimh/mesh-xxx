@@ -37,6 +37,7 @@ class FakeRadio extends Base {
   contacts: Listed[] = [];
   asked: number[] = [];
   singleReads = true;
+  ignoresReset = false;
 
   async close() {}
 
@@ -69,7 +70,7 @@ class FakeRadio extends Base {
       else this.reply(1, 2);
     } else if (command === 13) {
       const contact = this.contacts.find((item) => item.key === frame[1])!;
-      contact.pathLen = 0xff;
+      if (!this.ignoresReset) contact.pathLen = 0xff;
       this.reply(0);
     } else if (command === 2) {
       const contact = this.contacts.find((item) => item.key === frame[7])!;
@@ -164,5 +165,25 @@ describe("learning a path from the radio", () => {
     assert.deepEqual(returns, []);
     const sent = await link.sendOnRadio(hex(0xa1), [], "hi", { mode: "flood", attempt: 0, timestamp: 1 });
     assert.equal(sent.status === "sent" && sent.flooded, true);
+  });
+
+  it("clears a path the app did not know the radio had", async () => {
+    radio.contacts[0]!.pathLen = 0; // zero-hop, with no update sent to the app
+    await link.clearContactPath(hex(0xa1));
+    assert.equal(radio.contacts[0]!.pathLen, 0xff);
+    assert.deepEqual(radio.asked, [13, 30]);
+  });
+
+  it("checks a clear through the list when the firmware cannot read one contact", async () => {
+    radio.singleReads = false;
+    await link.clearContactPath(hex(0xa1));
+    assert.deepEqual(radio.asked, [13, 30, 4]);
+  });
+
+  it("does not claim a path is cleared when the radio still has it", async () => {
+    radio.learn(0xa1, [0x21]);
+    await pause();
+    radio.ignoresReset = true;
+    await assert.rejects(link.clearContactPath(hex(0xa1)), /still has a path/);
   });
 });

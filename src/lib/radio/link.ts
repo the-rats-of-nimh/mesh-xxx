@@ -1368,8 +1368,24 @@ export async function traceRoute(outbound: string[]): Promise<TraceOutcome> {
 }
 
 export async function clearContactPath(publicKeyHex: string): Promise<void> {
-  // Length 0 is a zero-hop send. Unknown (0xFF) is what the firmware floods.
-  await stageContactPath(publicKeyHex, [], "flood");
+  const key = publicKeyHex.toLowerCase();
+  if (!active) throw new Error("Radio not linked");
+  await withRadio(async () => {
+    const current = active;
+    if (!current) throw new Error("Radio not linked");
+    const known = current.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key);
+    if (!known) throw new Error("That contact is not on the radio");
+    // Always ask. What we last staged can be wrong if a path change was missed.
+    staged.delete(key);
+    await answered(current.connection.resetPath(known.publicKey), "The radio did not clear its path.");
+    const contact = (await readContact(current.connection, current.constants, key)) ?? (await readContactFromList(current.connection, key).catch(() => null));
+    if (!contact) throw new Error("The radio took the reset, but its path could not be checked.");
+    known.outPathLen = contact.outPathLen;
+    known.outPath = contact.outPath;
+    // Length 0 is a zero-hop send. Unknown (0xFF) is what the firmware floods.
+    if (pathHopCount(contact.outPathLen) != null) throw new Error("The radio still has a path for this contact.");
+    staged.set(key, pathMark([], "flood"));
+  });
 }
 
 export async function floodContact(publicKeyHex: string): Promise<void> {

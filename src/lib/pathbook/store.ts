@@ -1207,12 +1207,29 @@ export const useDesk = create<DeskState>((set, get) => ({
     const person = desk.contacts.find((item) => item.id === desk.activeId);
     const book = desk.books[desk.activeId];
     if (!book) return;
-    set({ desk: withActive(desk, dropRadioPath(book)) });
-    if (!person?.publicKey || !radioIsOpen()) return;
-    void clearContactPath(person.publicKey).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : "The radio kept its path.";
-      set({ radio: { ...get().radio, message } });
-    });
+    if (!person?.publicKey || !radioIsOpen()) {
+      set({
+        desk: withActive(desk, dropRadioPath(book)),
+        radio: { ...get().radio, message: "Path removed here. The radio is not linked, so it keeps its copy." },
+      });
+      return;
+    }
+    const slot = book.radioSlotId;
+    set({ radio: { ...get().radio, message: "Clearing the radio's path." } });
+    void clearContactPath(person.publicKey)
+      .then(() => {
+        const now = get().desk;
+        const live = now.books[person.id];
+        // A path that came back while clearing is new, so it stays.
+        const books = live && live.radioSlotId === slot ? { ...now.books, [person.id]: dropRadioPath(live) } : now.books;
+        const kept = books[person.id]?.candidates.length ?? 0;
+        const rest = kept === 0 ? "The next message floods." : `${kept} saved route${kept === 1 ? " is" : "s are"} still tried first.`;
+        set({ desk: { ...now, books }, radio: { ...get().radio, message: `Path cleared for ${person.name}. ${rest}` } });
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : "The radio kept its path.";
+        set({ radio: { ...get().radio, message } });
+      });
   },
   flood: () => {
     const desk = get().desk;

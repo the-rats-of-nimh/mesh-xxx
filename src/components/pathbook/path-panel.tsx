@@ -642,6 +642,9 @@ export function PathPanel() {
         <Button variant="secondary" onClick={clearPath} disabled={!linked && !book.radioSlotId}>
           Clear stored path
         </Button>
+        <p className="text-xs text-pretty text-subtle">
+          Clears the path this radio holds for this contact. Other saved routes stay, and are tried before a flood.
+        </p>
         <Button onClick={flood} disabled={!linked}>
           Flood for a path
         </Button>

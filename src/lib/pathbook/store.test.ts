@@ -10,6 +10,7 @@ const saved = new Map<string, string>();
 let events: RadioEvents;
 let sends: Sent[] = [];
 let open = false;
+let clearFails = false;
 /** What the app last wrote as the contact's path on the radio. Null means no path. */
 let onRadio: string | null | undefined;
 
@@ -32,7 +33,10 @@ const nothing = async () => undefined;
 mock.module(new URL("./sight.ts", import.meta.url).href, { namedExports: { loadSight: async () => new Map() } });
 mock.module(new URL("../radio/link.ts", import.meta.url).href, {
   namedExports: {
-    clearContactPath: async () => void (onRadio = null),
+    clearContactPath: async () => {
+      if (clearFails) throw new Error("The radio did not clear its path.");
+      onRadio = null;
+    },
     closeRadio: nothing,
     floodContact: nothing,
     forgetRadio: () => undefined,
@@ -107,6 +111,7 @@ describe("sending through the store", () => {
     mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_800_000_000_000 });
     saved.clear();
     sends = [];
+    clearFails = false;
     useDesk.getState().reset();
     useDesk.setState({ ready: true });
     useDesk.getState().connect("usb");
@@ -203,6 +208,26 @@ describe("sending through the store", () => {
     await settle();
     assert.equal(message().result, "acked");
     assert.deepEqual(book().candidates, []);
+  });
+
+  it("clears the radio's path, keeps other routes, and says so", async () => {
+    events.onReturn(KEY, [{ hash: "d4", name: "d4" }]);
+    useDesk.getState().clearPath();
+    await settle();
+    assert.equal(onRadio, null);
+    assert.equal(book().radioSlotId, null);
+    assert.deepEqual(book().candidates.map((candidate) => candidate.id).sort(), ["path-a1", "path-b2", "path-c3"]);
+    assert.equal(useDesk.getState().radio.message, "Path cleared for Ada. 3 saved routes are still tried first.");
+  });
+
+  it("keeps the route and reports the error when the radio does not clear it", async () => {
+    events.onReturn(KEY, [{ hash: "d4", name: "d4" }]);
+    clearFails = true;
+    useDesk.getState().clearPath();
+    await settle();
+    assert.equal(book().radioSlotId, "path-d4");
+    assert.ok(path("path-d4"));
+    assert.equal(useDesk.getState().radio.message, "The radio did not clear its path.");
   });
 
   it("does not invent a direct route when a flood is acked before its path is known", async () => {
