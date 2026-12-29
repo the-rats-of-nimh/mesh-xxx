@@ -194,6 +194,20 @@ export function dropRadioPath(book: Book): Book {
   };
 }
 
+/** Delete one path and its results. If a later flood finds it again, it starts as new. */
+export function removePath(book: Book, id: string): Book {
+  if (!book.candidates.some((candidate) => candidate.id === id)) return book;
+  const candidates = book.candidates.filter((candidate) => candidate.id !== id);
+  const queue = book.queue?.filter((item) => item !== id);
+  return {
+    ...book,
+    candidates,
+    queue,
+    radioSlotId: book.radioSlotId === id ? null : book.radioSlotId,
+    committedId: book.committedId === id ? (lineUp(candidates, queue)[0]?.id ?? null) : book.committedId,
+  };
+}
+
 export function commitPath(book: Book, id: string): Book {
   if (!book.candidates.some((candidate) => candidate.id === id)) return book;
   if (book.committedId === id) return book;

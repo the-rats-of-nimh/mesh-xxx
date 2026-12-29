@@ -6,9 +6,9 @@ import { paintRepeaters, storeTrace, type SnrReading } from "./trace.ts";
 import { pairKey, type Place } from "./los.ts";
 import { loadSight } from "./sight.ts";
 import { ackDeadline } from "../radio/ack.ts";
-import { applyAttempt, commitPath, dropRadioPath, findCandidate, firstTry, PATH_LIMIT, pathIdFor, placePath, rank, recordReturn, resetAckStats, reviseAck, setLocked, tryNext } from "./book.ts";
+import { applyAttempt, commitPath, dropRadioPath, findCandidate, firstTry, PATH_LIMIT, pathIdFor, placePath, rank, recordReturn, reflowBook, removePath, resetAckStats, reviseAck, setLocked, tryNext } from "./book.ts";
 import { hopDelays, segmentCount } from "./colors.ts";
-import { ackTarget, afterMiss, findAcked, markAccepted, markMissed, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored, TABLE_FULL_WAIT_MS } from "./outbox.ts";
+import { ackTarget, afterMiss, findAcked, markAccepted, markAcked, markMissed, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored, TABLE_FULL_WAIT_MS } from "./outbox.ts";
 import { archiveRadio, clearVault, mergeRadioDesk, storedRadio } from "./radios.ts";
 import { absorbNodes } from "../radio/adopt.ts";
 import { describeRadio } from "../radio/self.ts";
@@ -181,6 +181,12 @@ function keptDesk(desk: DeskFile): DeskFile {
   };
 }
 
+/** Scores fade while the app is closed, so a saved order can be out of date. Locked paths keep their place. */
+function rerank(desk: DeskFile): DeskFile {
+  const books = Object.fromEntries(Object.entries(desk.books).map(([id, book]) => [id, reflowBook(book)]));
+  return { ...desk, books };
+}
+
 function readDesk(): DeskFile | null {
   if (typeof window === "undefined") return null;
   try {
@@ -188,7 +194,7 @@ function readDesk(): DeskFile | null {
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!isDesk(parsed)) return null;
-    return normalize(keptDesk(backfillLog(restoreHistory(settleDesk(parsed)))));
+    return rerank(normalize(keptDesk(backfillLog(restoreHistory(settleDesk(parsed))))));
   } catch {
     return null;
   }
@@ -279,6 +285,7 @@ type DeskState = {
   placeCandidate: (id: string, position: number) => void;
   togglePathLock: (id: string) => void;
   resetPathStats: (id: string) => void;
+  deletePath: (id: string) => void;
   setMode: (mode: "contacts" | "traces" | "repeaters") => void;
   selectRepeater: (id: string) => void;
   addManual: (kind: "contact" | "repeater", rawKey: string, favorite: boolean) => boolean;
@@ -524,20 +531,15 @@ function waitForPath(): Promise<void> {
       await new Promise((resolve) => window.setTimeout(resolve, 0));
       await whenRadioIdle();
     })(),
-    new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
   ]);
 }
 
-function credit(book: Book, message: ChatMessage, tried: SentTry, learnedId: string | null, now: number): { book: Book; pathId: string | null } {
-  const target = ackTarget(tried, learnedId, book.candidates.length);
-  if (target.kind === "new-direct") {
-    const recorded = recordReturn(book, [], now);
-    const id = pathIdFor([]);
-    return { book: commitPath(applyAttempt(recorded, id, "acked", now), id), pathId: id };
-  }
+function credit(book: Book, message: ChatMessage, tried: SentTry, learnedId: string | null, now: number, commit = true): { book: Book; pathId: string | null } {
+  const target = ackTarget(tried, learnedId);
   if (target.kind === "path") {
     const scored = target.revise ? reviseAck(book, target.pathId, now) : applyAttempt(book, target.pathId, "acked", now);
-    return { book: commitPath(scored, target.pathId), pathId: target.pathId };
+    return { book: commit ? commitPath(scored, target.pathId) : scored, pathId: target.pathId };
   }
   return { book, pathId: tried.route === "direct" ? tried.pathId : message.route === "flood" ? message.pathId : null };
 }
@@ -551,6 +553,7 @@ function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => vo
     ackTimers.delete(message.id);
   }
   const epoch = linkEpoch;
+  const ackedAt = Date.now();
   void (async () => {
     // Only a flood ack arrives with a new path to read back.
     if (tried.route === "flood") await waitForPath();
@@ -567,7 +570,7 @@ function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => vo
     const now = Date.now();
     const credited = credit(book, live, tried, learnedSince(book, tried.sentAt), now);
     putMessage(get, set, contactId, message.id, () => ({
-      message: { ...live, result: "acked", pathId: credited.pathId, ackCrc: undefined, ackUntil: undefined, sending: undefined },
+      message: { ...live, result: "acked", tries: markAcked(live.tries, tried.ackCrc, ackedAt), pathId: credited.pathId, ackCrc: undefined, ackUntil: undefined, sending: undefined },
       book: credited.book,
     }));
     if (get().playback?.messageId === message.id) set({ playback: null });
@@ -580,7 +583,18 @@ function beginAck(get: () => DeskState, set: (partial: Partial<DeskState>) => vo
 
 function onAck(get: () => DeskState, set: (partial: Partial<DeskState>) => void, crc: number) {
   const hit = findAcked(get().desk, crc);
-  if (hit) beginAck(get, set, hit.contactId, hit.message, hit.tried);
+  if (!hit) return;
+  const { contactId, message, tried } = hit;
+  if (message.result !== "acked") {
+    beginAck(get, set, contactId, message, tried);
+    return;
+  }
+  // Another try already delivered this text. The ack still shows that this try's path works.
+  const now = Date.now();
+  putMessage(get, set, contactId, message.id, (live, book) => ({
+    message: { ...live, tries: markAcked(live.tries, tried.ackCrc, now) },
+    book: tried.route === "direct" ? credit(book, live, tried, null, now, false).book : book,
+  }));
 }
 
 function pauseForRoom(get: () => DeskState, set: (partial: Partial<DeskState>) => void) {
@@ -675,7 +689,7 @@ async function sendOne(
     attempt: planned.step.attempt,
     route,
     ackCrc: accepted.ackCrc ?? undefined,
-    ackUntil: sentAt + ackDeadline(accepted.estTimeout, path?.hops.length ?? 0),
+    ackUntil: sentAt + ackDeadline(accepted.estTimeout, path?.hops.length ?? 0, accepted.flooded || route === "flood"),
     sentAt,
     radioFlooded,
     plan,
@@ -842,6 +856,24 @@ export const useDesk = create<DeskState>((set, get) => ({
     if (!book?.candidates.some((candidate) => candidate.id === id)) return;
     set({ desk: withActive(desk, resetAckStats(book, id)) });
     syncLead(get);
+  },
+  deletePath: (id) => {
+    const desk = get().desk;
+    const book = desk.books[desk.activeId];
+    if (!book?.candidates.some((candidate) => candidate.id === id)) return;
+    const next = removePath(book, id);
+    set({ desk: withActive(desk, next), viewedId: get().viewedId === id ? null : get().viewedId });
+    if (next.candidates.length > 0) {
+      syncLead(get);
+      return;
+    }
+    // The radio keeps its own copy of the last path, and would hand it back on the next link.
+    const person = desk.contacts.find((item) => item.id === desk.activeId);
+    if (!person?.publicKey || !radioIsOpen()) return;
+    void clearContactPath(person.publicKey).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "The radio kept its path.";
+      set({ radio: { ...get().radio, message } });
+    });
   },
   setMode: (mode) => {
     const desk = get().desk;
@@ -1328,11 +1360,13 @@ export const useDesk = create<DeskState>((set, get) => ({
         if (leaving.source === "radio") archiveRadio(leaving);
         const key = incoming.self?.publicKey;
         const saved = key ? storedRadio(key) : null;
-        const desk = restoreHistory(
-          mergeRadioDesk(saved, incoming, {
-            user: leaving.user ?? saved?.user,
-            useRadioLocation: leaving.useRadioLocation,
-          }),
+        const desk = rerank(
+          restoreHistory(
+            mergeRadioDesk(saved, incoming, {
+              user: leaving.user ?? saved?.user,
+              useRadioLocation: leaving.useRadioLocation,
+            }),
+          ),
         );
         const expected = pendingSetup;
         pendingSetup = null;

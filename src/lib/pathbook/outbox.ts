@@ -10,7 +10,6 @@ export type Outbound = { contactId: string; message: ChatMessage };
 
 export type AckTarget =
   | { kind: "path"; pathId: string; revise: boolean }
-  | { kind: "new-direct" }
   | { kind: "none" };
 
 /** One timestamp per text. The ack hash is the timestamp, the attempt, and the text. */
@@ -114,15 +113,15 @@ export function markMissed(tries: SentTry[] | undefined): SentTry[] | undefined 
   return tries?.map((item, index) => (index === tries.length - 1 ? { ...item, missed: true } : item));
 }
 
-/** A miss either waits at the tail for another route, or the text is finished. */
+/** A miss either waits at the tail for the next step of its plan, or the text is finished. */
 export function afterMiss(message: ChatMessage, next: DeliveryStep | null, now: number): ChatMessage {
-  const stop = message.route === "flood" || message.radioFlooded === true || next == null;
-  if (!stop && message.route === "direct") {
+  const stop = message.radioFlooded === true || next == null;
+  if (!stop) {
     return {
       ...message,
       result: "queued",
       queuedAt: now,
-      tries: markMissed(message.tries),
+      tries: message.route === "direct" ? markMissed(message.tries) : message.tries,
       ackCrc: undefined,
       ackUntil: undefined,
       radioFlooded: undefined,
@@ -141,26 +140,30 @@ export function afterMiss(message: ChatMessage, next: DeliveryStep | null, now: 
   };
 }
 
-/** The text and the exact try an ack answers. Earlier tries still count after a retry or a timeout. */
+/** The text and the exact try an ack answers. Earlier tries still count after a retry, a timeout, or another try's ack. */
 export function findAcked(desk: DeskFile, crc: number): { contactId: string; message: ChatMessage; tried: SentTry } | null {
   const want = crc >>> 0;
   for (const [contactId, book] of Object.entries(desk.books)) {
     for (const message of book.messages) {
-      if (message.from !== "me" || message.result === "acked") continue;
-      const tried = message.tries?.find((item) => item.ackCrc != null && item.ackCrc >>> 0 === want);
+      if (message.from !== "me") continue;
+      const tried = message.tries?.find((item) => item.ackedAt == null && item.ackCrc != null && item.ackCrc >>> 0 === want);
       if (tried) return { contactId, message, tried };
     }
   }
   return null;
 }
 
+/** Note when a try's ack arrived. */
+export function markAcked(tries: SentTry[] | undefined, crc: number | undefined, at: number): SentTry[] | undefined {
+  return tries?.map((item) => (item.ackCrc === crc && item.ackedAt == null ? { ...item, ackedAt: at } : item));
+}
+
 /** A direct ack credits the path that try used. A flood ack credits only the path the radio learned from it. */
-export function ackTarget(tried: SentTry, learnedId: string | null, candidateCount: number): AckTarget {
+export function ackTarget(tried: SentTry, learnedId: string | null): AckTarget {
   if (tried.route === "direct") {
     return tried.pathId ? { kind: "path", pathId: tried.pathId, revise: tried.missed === true } : { kind: "none" };
   }
-  if (learnedId) return { kind: "path", pathId: learnedId, revise: false };
-  return candidateCount === 0 ? { kind: "new-direct" } : { kind: "none" };
+  return learnedId ? { kind: "path", pathId: learnedId, revise: false } : { kind: "none" };
 }
 
 /** A reload can still match an ack the radio has not pushed yet. Anything else pending is over. */

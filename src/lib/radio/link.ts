@@ -102,7 +102,7 @@ type MeshConnection = {
 type MeshModule = {
   Constants: {
     PushCodes: { SendConfirmed: number; PathUpdated: number; MsgWaiting: number; TraceData: number; Advert: number; NewAdvert: number };
-    ResponseCodes: { Sent: number; Err: number };
+    ResponseCodes: { Sent: number; Err: number; Contact: number };
   };
   WebSerialConnection: { open: () => Promise<MeshConnection> };
   WebBleConnection: { open: () => Promise<MeshConnection> };
@@ -145,7 +145,9 @@ let active: { connection: MeshConnection; contacts: MeshContact[]; constants: Me
 let events: RadioEvents | null = null;
 let pollTimer = 0;
 let inflight = 0;
-let pathQueued: string | null = null;
+/** Contacts whose new path is still to be read. Several can change while the radio is busy. */
+const pathsQueued = new Set<string>();
+const GET_CONTACT_BY_KEY = 30;
 let scopeMisses = 0;
 let inboxQueued = false;
 let inboxReady = false;
@@ -158,19 +160,19 @@ const guestTried = new Set<string>();
 const radioQueue: Array<{ grant: () => void; cancel: () => void }> = [];
 
 function noteIdle() {
-  if (inflight > 0 || pathQueued || radioQueue.length > 0) return;
+  if (inflight > 0 || pathsQueued.size > 0 || radioQueue.length > 0) return;
   for (const waiter of idleWaiters) waiter();
   idleWaiters.clear();
 }
 
 export function whenRadioIdle(): Promise<void> {
-  if (inflight === 0 && !pathQueued && radioQueue.length === 0) return Promise.resolve();
+  if (inflight === 0 && pathsQueued.size === 0 && radioQueue.length === 0) return Promise.resolve();
   return new Promise((resolve) => idleWaiters.add(resolve));
 }
 
 /** Take the radio before the caller awaits. Two callers that both check "idle" and then await will otherwise send at the same time. */
 function reserveRadio(): Promise<void> {
-  if (inflight === 0 && pathQueued == null && radioQueue.length === 0) {
+  if (inflight === 0 && pathsQueued.size === 0 && radioQueue.length === 0) {
     inflight += 1;
     return Promise.resolve();
   }
@@ -204,9 +206,9 @@ function withRadio<T>(work: () => Promise<T>): Promise<T> {
 function finishFlight() {
   inflight = Math.max(0, inflight - 1);
   if (inflight > 0) return;
-  if (pathQueued) {
-    const key = pathQueued;
-    pathQueued = null;
+  const [key] = pathsQueued;
+  if (key) {
+    pathsQueued.delete(key);
     void refreshPath(key);
     return;
   }
@@ -768,23 +770,60 @@ export async function openRadio(via: RadioVia, handlers: RadioEvents, restore = 
   return desk;
 }
 
+/** One contact, straight from the radio. Null when it does not answer or does not have it. */
+function readContact(connection: MeshConnection, constants: MeshModule["Constants"], publicKeyHex: string): Promise<MeshContact | null> {
+  return new Promise((resolve) => {
+    const finish = (contact: MeshContact | null) => {
+      window.clearTimeout(timer);
+      connection.off(constants.ResponseCodes.Contact, onContact);
+      connection.off(constants.ResponseCodes.Err, onErr);
+      resolve(contact);
+    };
+    const onContact = (payload: unknown) => {
+      const contact = payload as MeshContact;
+      if (hexOf(contact.publicKey).toLowerCase() === publicKeyHex) finish(contact);
+    };
+    const onErr = () => finish(null);
+    const timer = window.setTimeout(() => finish(null), 3000);
+    connection.on(constants.ResponseCodes.Contact, onContact);
+    connection.on(constants.ResponseCodes.Err, onErr);
+    const frame = new Uint8Array(33);
+    frame[0] = GET_CONTACT_BY_KEY;
+    frame.set(keyFromHex(publicKeyHex), 1);
+    void connection.sendToRadioFrame(frame).catch(() => finish(null));
+  });
+}
+
+/** Every contact, for firmware that cannot be asked for one. */
+function readContactFromList(connection: MeshConnection, publicKeyHex: string): Promise<MeshContact | null> {
+  return Promise.race([
+    connection.getContacts().then((contacts) => contacts.find((item) => hexOf(item.publicKey).toLowerCase() === publicKeyHex) ?? null),
+    new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 12000)),
+  ]);
+}
+
 async function refreshPath(publicKeyHex: string) {
   const current = active;
   if (!current) return;
+  const key = publicKeyHex.toLowerCase();
+  // The radio changed this path itself, so what we last wrote no longer says what it holds.
+  staged.delete(key);
   if (inflight > 0) {
-    pathQueued = publicKeyHex;
+    pathsQueued.add(key);
     return;
   }
   inflight += 1;
   try {
-    const contacts = await current.connection.getContacts();
-    current.contacts = contacts;
-    const contact = contacts.find((item) => hexOf(item.publicKey).toLowerCase() === publicKeyHex.toLowerCase());
-    if (!contact) return;
-    const hops = pathHopCount(contact.outPathLen) === 0 ? [] : hopsFrom(contact, contacts);
-    if (pathHopCount(contact.outPathLen) == null) return;
-    staged.set(publicKeyHex.toLowerCase(), pathMark(hops, "path"));
-    events?.onReturn(publicKeyHex, hops);
+    const contact = (await readContact(current.connection, current.constants, key)) ?? (await readContactFromList(current.connection, key));
+    if (!contact || active !== current) return;
+    const index = current.contacts.findIndex((item) => hexOf(item.publicKey).toLowerCase() === key);
+    if (index >= 0) current.contacts[index] = contact;
+    else current.contacts.push(contact);
+    const count = pathHopCount(contact.outPathLen);
+    if (count == null) return;
+    const hops = count === 0 ? [] : hopsFrom(contact, current.contacts);
+    staged.set(key, pathMark(hops, "path"));
+    events?.onReturn(key, hops);
   } catch {
     // The path is still on the radio. The next return will read it.
   } finally {
@@ -896,6 +935,7 @@ export async function closeRadio() {
   stopPoll();
   inboxReady = false;
   staged.clear();
+  pathsQueued.clear();
   guestTried.clear();
   const waiting = radioQueue.splice(0);
   for (const waiter of waiting) waiter.cancel();

@@ -11,11 +11,13 @@ export type { DeliveryStep } from "./types.ts";
  */
 export const DIRECT_BUDGET = 2;
 
-/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most two tries, then one flood. */
+/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most two tries, then one flood. An empty book floods up to twice. */
 export function deliveryPlan(book: Book, budget = DIRECT_BUDGET): DeliveryStep[] {
   const cap = Math.min(DIRECT_BUDGET, Math.max(0, Math.floor(budget)));
   const open = lineUp(book.candidates, book.queue);
-  if (open.length === 0 || cap === 0) return [{ kind: "flood", attempt: 0 }];
+  // With nothing stored, a lost flood or a lost reply would otherwise end the message after one try.
+  if (open.length === 0) return [{ kind: "flood", attempt: 0 }, { kind: "flood", attempt: 1 }];
+  if (cap === 0) return [{ kind: "flood", attempt: 0 }];
   const directs: DeliveryStep[] = [];
   for (let attempt = 0; attempt < cap; attempt += 1) {
     const path = open[attempt % open.length];

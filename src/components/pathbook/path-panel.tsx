@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Info, Lock, LockOpen } from "lucide-react";
+import { Info, Lock, LockOpen, Trash2 } from "lucide-react";
 import { Button, lit } from "@/components/ui/button";
 import { findCandidate, firstTry, lineUp, reliability, repeaterScore, type Reliability } from "@/lib/pathbook/book";
 import { ROUTE_HEX, ROUTE_SWATCH, routeColorIndex } from "@/lib/pathbook/colors";
@@ -298,7 +298,17 @@ function OrderMark({ position, total, onPlace }: { position: number; total: numb
   );
 }
 
-function ResetAckDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+function ConfirmDialog({
+  message,
+  action,
+  onCancel,
+  onConfirm,
+}: {
+  message: string;
+  action: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCancel();
@@ -311,19 +321,19 @@ function ResetAckDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfi
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="reset-ack-title"
+        aria-labelledby="confirm-title"
         className="w-full max-w-sm rounded-lg border border-border bg-card p-4 text-sm shadow-lg"
         onClick={(event) => event.stopPropagation()}
       >
-        <p id="reset-ack-title" className="text-pretty text-foreground">
-          Resetting the ACK stats will affect this route's ranking. Are you sure?
+        <p id="confirm-title" className="text-pretty text-foreground">
+          {message}
         </p>
         <div className="mt-4 flex justify-end gap-2">
           <Button type="button" variant="secondary" onClick={onCancel}>
             Cancel
           </Button>
           <Button type="button" variant="secondary" className={lit(true)} onClick={onConfirm}>
-            Reset
+            {action}
           </Button>
         </div>
       </div>
@@ -348,6 +358,7 @@ function CandidateRow({
   onPlace,
   onLock,
   onReset,
+  onDelete,
   onNode,
 }: {
   candidate: Candidate;
@@ -365,12 +376,13 @@ function CandidateRow({
   onPlace: (id: string, position: number) => void;
   onLock: (id: string) => void;
   onReset: (id: string) => void;
+  onDelete: (id: string) => void;
   onNode: (stop: Stop) => void;
 }) {
   const report = reliability(candidate);
   const tone = scoreTone(report.score);
   const [routeOpen, setRouteOpen] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<"reset" | "delete" | null>(null);
   const stops: Stop[] = [
     { name: fromName, kind: "companion", role: "self", score: null, acked: false },
     ...candidate.hops.map((hop) => {
@@ -393,6 +405,8 @@ function CandidateRow({
         onSelect(candidate.id);
       }}
       onKeyDown={(event) => {
+        // Keys pressed on a button inside the row belong to that button.
+        if (event.target !== event.currentTarget) return;
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
         onSelect(candidate.id);
@@ -446,6 +460,15 @@ function CandidateRow({
               {report.score}
             </span>
             <ScoreInfo report={report} />
+            <button
+              type="button"
+              aria-label="Delete route"
+              title="Delete route"
+              onClick={() => setConfirm("delete")}
+              className="-my-2 -mr-2 inline-flex p-2 text-subtle hover:text-bad focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Trash2 className="size-4" aria-hidden />
+            </button>
           </div>
         </div>
       </div>
@@ -460,7 +483,7 @@ function CandidateRow({
           </span>
           <button
             type="button"
-            onClick={() => setConfirm(true)}
+            onClick={() => setConfirm("reset")}
             className="text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             Reset
@@ -470,7 +493,22 @@ function CandidateRow({
           <span className="tabular-nums">Trace {Math.min(...candidate.trace.snrs).toFixed(1)} dB</span>
         ) : null}
       </div>
-      {confirm ? <ResetAckDialog onCancel={() => setConfirm(false)} onConfirm={() => { setConfirm(false); onReset(candidate.id); }} /> : null}
+      {confirm ? (
+        <ConfirmDialog
+          message={
+            confirm === "delete"
+              ? "Delete this route and its history? A later flood can find it again."
+              : "Resetting the ACK stats will affect this route's ranking. Are you sure?"
+          }
+          action={confirm === "delete" ? "Delete" : "Reset"}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => {
+            setConfirm(null);
+            if (confirm === "delete") onDelete(candidate.id);
+            else onReset(candidate.id);
+          }}
+        />
+      ) : null}
     </li>
   );
 }
@@ -484,6 +522,7 @@ export function PathPanel() {
   const placeCandidate = useDesk((state) => state.placeCandidate);
   const togglePathLock = useDesk((state) => state.togglePathLock);
   const resetPathStats = useDesk((state) => state.resetPathStats);
+  const deletePath = useDesk((state) => state.deletePath);
   const viewedId = useDesk((state) => state.viewedId);
   const playback = useDesk((state) => state.playback);
   const showNode = useDesk((state) => state.showNode);
@@ -526,7 +565,7 @@ export function PathPanel() {
       <section className="flex flex-col gap-3">
         <h3 className="text-xs font-medium tracking-wide text-subtle uppercase">Candidates</h3>
         <p className="text-xs text-pretty text-subtle">
-          The score is the estimated chance of an ack, out of 100. Recent results count most. Sends start at the top. Click a position to move a path. Lock it to keep that spot. A message gets two tries, then floods once.
+          The score is the estimated chance of an ack, out of 100. Recent results count most. Sends start at the top. Click a position to move a path. Lock it to keep that spot. A message gets two tries, then floods once. With no routes stored, it floods up to twice.
         </p>
         <ol className="flex flex-col gap-2">
           {ordered.map((candidate, index) => (
@@ -547,6 +586,7 @@ export function PathPanel() {
               onPlace={placeCandidate}
               onLock={togglePathLock}
               onReset={resetPathStats}
+              onDelete={deletePath}
               onNode={(stop) => {
                 const point = nodeAt(desk, contact, stop);
                 if (point) showNode(point);

@@ -10,6 +10,8 @@ const saved = new Map<string, string>();
 let events: RadioEvents;
 let sends: Sent[] = [];
 let open = false;
+/** What the app last wrote as the contact's path on the radio. Null means no path. */
+let onRadio: string | null | undefined;
 
 const localStorage = {
   getItem: (key: string) => saved.get(key) ?? null,
@@ -30,7 +32,7 @@ const nothing = async () => undefined;
 mock.module(new URL("./sight.ts", import.meta.url).href, { namedExports: { loadSight: async () => new Map() } });
 mock.module(new URL("../radio/link.ts", import.meta.url).href, {
   namedExports: {
-    clearContactPath: nothing,
+    clearContactPath: async () => void (onRadio = null),
     closeRadio: nothing,
     floodContact: nothing,
     forgetRadio: () => undefined,
@@ -52,7 +54,7 @@ mock.module(new URL("../radio/link.ts", import.meta.url).href, {
     },
     setRadioRegion: async (name: string) => name,
     applyRadioSetup: nothing,
-    stageContactPath: nothing,
+    stageContactPath: async (_key: string, hops: { hash: string }[]) => void (onRadio = hops.map((hop) => hop.hash).join("-")),
     traceRoute: nothing,
     whenRadioIdle: nothing,
   },
@@ -156,6 +158,79 @@ describe("sending through the store", () => {
     await settle();
     assert.equal(message().result, "acked");
     assert.equal(message().pathId, "path-b2");
+  });
+
+  it("counts a late ack for one path after another path delivered the message", async () => {
+    await wait(20_000);
+    events.onAck?.(101);
+    await settle();
+    assert.equal(message().pathId, "path-b2");
+    await wait(500);
+    events.onAck?.(100);
+    events.onAck?.(100);
+    await settle();
+    assert.deepEqual([path("path-a1").attempts, path("path-a1").acks], [1, 1]);
+    assert.deepEqual([path("path-b2").attempts, path("path-b2").acks], [1, 1]);
+    assert.equal(message().pathId, "path-b2");
+    assert.equal(message().tries![0]!.ackedAt, Date.now());
+  });
+
+  it("re-ranks a saved order on load, but leaves a locked path in place", () => {
+    for (const locked of [false, true]) {
+      const desk = radioDesk(["a1", "b2"]);
+      const [a, b] = desk.books.ada!.candidates;
+      Object.assign(a!, { attempts: 9, lastResult: "timeout", lastTriedAt: Date.now(), locked });
+      desk.books.ada!.queue = [a!.id, b!.id];
+      saved.set("pathbook.v2", JSON.stringify(desk));
+      useDesk.setState({ ready: false });
+      useDesk.getState().hydrate();
+      assert.deepEqual(book().queue, locked ? ["path-a1", "path-b2"] : ["path-b2", "path-a1"]);
+    }
+  });
+
+  it("deletes a route, and clears the radio's copy with the last one", async () => {
+    useDesk.getState().togglePathLock("path-a1");
+    useDesk.getState().deletePath("path-a1");
+    assert.deepEqual(book().queue, ["path-b2", "path-c3"]);
+    assert.equal(onRadio, "b2");
+    useDesk.getState().deletePath("path-b2");
+    useDesk.getState().deletePath("path-c3");
+    assert.deepEqual(book().candidates, []);
+    assert.equal(onRadio, null);
+    assert.equal(message().text, "hello");
+    // An ack for a deleted route still delivers the message, but does not bring the route back.
+    events.onAck?.(100);
+    await settle();
+    assert.equal(message().result, "acked");
+    assert.deepEqual(book().candidates, []);
+  });
+
+  it("does not invent a direct route when a flood is acked before its path is known", async () => {
+    for (const id of ["path-a1", "path-b2", "path-c3"]) useDesk.getState().deletePath(id);
+    await wait(20_000);
+    assert.equal(sends.at(-1)?.mode, "flood");
+    events.onAck?.(102);
+    await settle();
+    await wait(1000);
+    assert.equal(message().result, "acked");
+    assert.deepEqual(book().candidates, []);
+    events.onReturn(KEY, [{ hash: "d4", name: "d4" }]);
+    assert.deepEqual(book().candidates.map((candidate) => candidate.id), ["path-d4"]);
+  });
+
+  it("floods a second time when no route is stored", async () => {
+    for (const id of ["path-a1", "path-b2", "path-c3"]) useDesk.getState().deletePath(id);
+    for (let round = 0; round < 4; round += 1) await wait(20_000);
+    sends = [];
+    useDesk.getState().send("again");
+    await settle();
+    await wait(9_000);
+    assert.equal(sends.length, 1);
+    await wait(1_000);
+    assert.deepEqual(sends.map((item) => `${item.mode}:${item.attempt}`), ["flood:0", "flood:1"]);
+    for (let round = 0; round < 4; round += 1) await wait(20_000);
+    assert.equal(sends.length, 2);
+    assert.equal(book().messages[1]!.result, "flooded");
   });
 
   it("skips a planned path that has since been removed", async () => {

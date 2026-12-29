@@ -48,7 +48,10 @@ describe("delivery plan", () => {
     }
   });
 
-  it("floods once when nothing is stored", () => {
-    assert.deepEqual(deliveryPlan(book([])), [{ kind: "flood", attempt: 0 }]);
+  it("floods twice when nothing is stored", () => {
+    assert.deepEqual(deliveryPlan(book([])), [
+      { kind: "flood", attempt: 0 },
+      { kind: "flood", attempt: 1 },
+    ]);
   });
 });

@@ -46,6 +46,8 @@ export type SentTry = {
   sentAt: number;
   /** Already scored as a miss. A late ack revises that try instead of adding one. */
   missed?: boolean;
+  /** When its ack arrived. Set once, so a repeated ack is not counted again. */
+  ackedAt?: number;
 };
 
 export type ChatMessage = {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { applyAttempt, reflowBook } from "./book.ts";
-import { IN_FLIGHT_CAP, ackTarget, afterMiss, findAcked, inFlightCount, markAccepted, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored } from "./outbox.ts";
+import { IN_FLIGHT_CAP, ackTarget, afterMiss, findAcked, inFlightCount, markAccepted, markAcked, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored } from "./outbox.ts";
 import type { Book, ChatMessage, DeskFile, SentTry } from "./types.ts";
 
 function text(partial: Partial<ChatMessage> & Pick<ChatMessage, "id">): ChatMessage {
@@ -105,6 +105,9 @@ describe("outbound queue", () => {
     assert.deepEqual(missed.tries, [sent({ pathId: "a", ackCrc: 7, missed: true })]);
     const flooded = afterMiss(text({ id: "f", route: "flood", pathId: "a" }), null, 90);
     assert.equal(flooded.result, "flooded");
+    const again = afterMiss(text({ id: "g", route: "flood", tries: [sent({ route: "flood", ackCrc: 8 })] }), { kind: "flood", attempt: 1 }, 90);
+    assert.equal(again.result, "queued");
+    assert.deepEqual(again.tries, [sent({ route: "flood", ackCrc: 8 })]);
     assert.equal(flooded.pathId, null);
     const stopped = afterMiss(text({ id: "r", route: "direct", pathId: "a", radioFlooded: true }), { kind: "flood", attempt: 2 }, 90);
     assert.equal(stopped.result, "flooded");
@@ -130,19 +133,20 @@ describe("outbound queue", () => {
       assert.equal(findAcked(file, -1)?.tried.pathId, "b");
       assert.equal(findAcked(file, 12), null);
     }
-    const done = desk({ ada: book([text({ id: "m", result: "acked", tries })]) });
+    // A second try's ack still counts after delivery, but the same ack does not count twice.
+    const done = desk({ ada: book([text({ id: "m", result: "acked", tries: markAcked(tries, 11, 50) })]) });
     assert.equal(findAcked(done, 11), null);
+    assert.equal(findAcked(done, -1)?.tried.pathId, "b");
   });
 
   it("credits the path the acked try used, and revises it only if that try was scored as a miss", () => {
-    assert.deepEqual(ackTarget(sent({ pathId: "a", missed: true }), "b", 2), { kind: "path", pathId: "a", revise: true });
-    assert.deepEqual(ackTarget(sent({ pathId: "b" }), "a", 2), { kind: "path", pathId: "b", revise: false });
+    assert.deepEqual(ackTarget(sent({ pathId: "a", missed: true }), "b"), { kind: "path", pathId: "a", revise: true });
+    assert.deepEqual(ackTarget(sent({ pathId: "b" }), "a"), { kind: "path", pathId: "b", revise: false });
   });
 
   it("credits a flood only to the path it taught the radio, never to a direct try that missed", () => {
-    assert.deepEqual(ackTarget(sent({ route: "flood" }), "learned", 2), { kind: "path", pathId: "learned", revise: false });
-    assert.deepEqual(ackTarget(sent({ route: "flood" }), null, 2), { kind: "none" });
-    assert.deepEqual(ackTarget(sent({ route: "flood" }), null, 0), { kind: "new-direct" });
+    assert.deepEqual(ackTarget(sent({ route: "flood" }), "learned"), { kind: "path", pathId: "learned", revise: false });
+    assert.deepEqual(ackTarget(sent({ route: "flood" }), null), { kind: "none" });
   });
 
   it("records the ack hash on the accepted text and advances the try count", () => {
