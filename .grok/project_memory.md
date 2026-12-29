@@ -1,0 +1,4 @@
+- Project focuses on custom MeshCore firmware for RAK WisMesh Pocket V3 (RAK4631 nRF52840 + SX1262 with SH1106 display) [2026-11-30]
+- Device is running a custom-compiled BLE companion build from MeshCore PR #3651 (dev branch display driver support) [2026-11-30]
+- Primary immediate task: read-only inspection of device info, version, and config [2026-11-30]
+- Created MeshCore Radio Assistant bot for inspecting, backing up, and managing custom MeshCore/Meshtastic firmware on devices like the RAK WisMesh Pocket V3 [2026-11-30]

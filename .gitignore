@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.node_modules.lock
+
+# Build output and caches
+.vercel/
+.output/
+.nitro/
+.tanstack/
+dist/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Logs and OS files
+*.log
+.DS_Store
+
+# App Builder session files
+.grok/og-pending
+artifacts/
+attachments/
+screenshots/*
+!screenshots/.gitkeep
