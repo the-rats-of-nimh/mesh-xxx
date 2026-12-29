@@ -1399,27 +1399,16 @@ export async function floodContact(publicKeyHex: string): Promise<void> {
   }
   if (!contact) throw new Error("That contact is not on the radio");
   const known = contact;
-  try {
-    await withRadio(async () => {
-      if (!active) throw new Error("Radio not linked");
-      const live = active.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key) ?? known;
-      // Reset and send under one lock. A zero-hop path here would probe direct, not flood.
-      if (pathHopCount(live.outPathLen) != null) {
-        await active.connection.resetPath(live.publicKey);
-        live.outPathLen = 0xff;
-      }
-      staged.set(key, pathMark([], "flood"));
-      await Promise.race([
-        active.connection.sendTextMessage(live.publicKey, "."),
-        new Promise((_, reject) => {
-          window.setTimeout(() => reject(new Error("The radio did not send the flood.")), 8000);
-        }),
-      ]);
-    });
-  } catch (error) {
-    if (error instanceof Error && error.message === "The radio did not send the flood.") throw error;
-    if (error instanceof Error && error.message === "Radio not linked") throw error;
-    if (error instanceof Error && error.message === "That contact is not on the radio") throw error;
-    throw new Error("The radio did not send the flood.");
-  }
+  await withRadio(async () => {
+    if (!active) throw new Error("Radio not linked");
+    const { connection, contacts } = active;
+    const live = contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key) ?? known;
+    // Reset and send under one lock. Always reset: a path the app missed would send this probe direct.
+    staged.delete(key);
+    await answered(connection.resetPath(live.publicKey), "The radio did not clear its path, so no flood was sent.");
+    live.outPathLen = 0xff;
+    const sent = (await answered(connection.sendTextMessage(live.publicKey, "."), "The radio did not send the flood.")) as { result?: number } | undefined;
+    if (sent?.result !== 1) throw new Error("The radio sent this along a stored path instead of flooding.");
+    staged.set(key, pathMark([], "flood"));
+  });
 }

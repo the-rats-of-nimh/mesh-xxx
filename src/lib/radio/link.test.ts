@@ -186,4 +186,17 @@ describe("learning a path from the radio", () => {
     radio.ignoresReset = true;
     await assert.rejects(link.clearContactPath(hex(0xa1)), /still has a path/);
   });
+
+  it("floods for a path even when the app did not know the radio had one", async () => {
+    radio.contacts[0]!.pathLen = 0; // zero-hop, with no update sent to the app
+    await link.floodContact(hex(0xa1));
+    assert.deepEqual(radio.asked, [13, 2]);
+    assert.equal(radio.contacts[0]!.pathLen, 0xff);
+  });
+
+  it("does not claim a flood when the radio sent the probe direct", async () => {
+    radio.contacts[0]!.pathLen = 0;
+    radio.ignoresReset = true;
+    await assert.rejects(link.floodContact(hex(0xa1)), /instead of flooding/);
+  });
 });
