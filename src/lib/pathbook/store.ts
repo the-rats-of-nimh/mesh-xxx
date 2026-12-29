@@ -695,6 +695,9 @@ async function sendOne(
     plan,
   });
   putMessage(get, set, contactId, messageId, () => ({ message: pending }));
+  if (route === "flood" && !accepted.flooded) {
+    set({ radio: { ...get().radio, message: "The radio sent this along a stored path instead of flooding." } });
+  }
   if (typeof pending.ackUntil === "number") armAck(get, set, contactId, messageId, pending.ackUntil, epoch);
   restoreContact(get, contactId);
   return "next";

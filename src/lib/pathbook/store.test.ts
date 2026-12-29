@@ -11,6 +11,7 @@ let events: RadioEvents;
 let sends: Sent[] = [];
 let open = false;
 let clearFails = false;
+let floodsGoDirect = false;
 /** What the app last wrote as the contact's path on the radio. Null means no path. */
 let onRadio: string | null | undefined;
 
@@ -54,7 +55,7 @@ mock.module(new URL("../radio/link.ts", import.meta.url).href, {
     // Each attempt gets its own ack hash, as on the radio: 100, 101, 102.
     sendOnRadio: async (_key: string, hops: { hash: string }[], _text: string, options: { attempt: number; mode: string }): Promise<SendAccept> => {
       sends.push({ hops: hops.map((hop) => hop.hash).join("-"), attempt: options.attempt, mode: options.mode });
-      return { status: "sent", flooded: options.mode === "flood", ackCrc: 100 + options.attempt, estTimeout: 1000 };
+      return { status: "sent", flooded: options.mode === "flood" && !floodsGoDirect, ackCrc: 100 + options.attempt, estTimeout: 1000 };
     },
     setRadioRegion: async (name: string) => name,
     applyRadioSetup: nothing,
@@ -112,6 +113,7 @@ describe("sending through the store", () => {
     saved.clear();
     sends = [];
     clearFails = false;
+    floodsGoDirect = false;
     useDesk.getState().reset();
     useDesk.setState({ ready: true });
     useDesk.getState().connect("usb");
@@ -256,6 +258,13 @@ describe("sending through the store", () => {
     for (let round = 0; round < 4; round += 1) await wait(20_000);
     assert.equal(sends.length, 2);
     assert.equal(book().messages[1]!.result, "flooded");
+  });
+
+  it("says so when the radio sends a flood along a stored path", async () => {
+    floodsGoDirect = true;
+    for (let round = 0; round < 2; round += 1) await wait(20_000);
+    assert.equal(sends.at(-1)?.mode, "flood");
+    assert.match(useDesk.getState().radio.message, /instead of flooding/);
   });
 
   it("skips a planned path that has since been removed", async () => {

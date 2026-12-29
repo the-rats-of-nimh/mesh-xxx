@@ -199,4 +199,11 @@ describe("learning a path from the radio", () => {
     radio.ignoresReset = true;
     await assert.rejects(link.floodContact(hex(0xa1)), /instead of flooding/);
   });
+
+  it("floods a message even when the app did not know the radio had a path", async () => {
+    radio.contacts[0]!.pathLen = 0; // zero-hop, with no update sent to the app
+    const sent = await link.sendOnRadio(hex(0xa1), [], "hi", { mode: "flood", attempt: 0, timestamp: 1 });
+    assert.equal(sent.status === "sent" && sent.flooded, true);
+    assert.deepEqual(radio.asked, [13, 2]);
+  });
 });

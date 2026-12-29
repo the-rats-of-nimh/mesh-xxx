@@ -1204,11 +1204,13 @@ async function stageLocked(publicKeyHex: string, hops: Hop[], mode: "path" | "fl
   const mark = pathMark(hops, mode);
   const current = active;
   if (!current) throw new Error("Radio not linked");
-  if (staged.get(key) === mark) return;
+  // A flood always resets. If a path change was missed, the mark is wrong and the text would go direct.
+  if (mode === "path" && staged.get(key) === mark) return;
   const contact = current.contacts.find((item) => hexOf(item.publicKey).toLowerCase() === key);
   if (!contact) throw new Error("That contact is not on the radio");
   if (mode === "flood") {
-    await current.connection.resetPath(contact.publicKey);
+    staged.delete(key);
+    await answered(current.connection.resetPath(contact.publicKey), "The radio did not clear its path.");
     contact.outPathLen = 0xff;
   } else if (hops.length === 0) {
     const packed = packPath([], true);
@@ -1243,14 +1245,13 @@ async function stageLocked(publicKeyHex: string, hops: Hop[], mode: "path" | "fl
   staged.set(key, mark);
 }
 
-export async function stageContactPath(publicKeyHex: string, hops: Hop[], mode: "path" | "flood" = "path"): Promise<void> {
+export async function stageContactPath(publicKeyHex: string, hops: Hop[]): Promise<void> {
   const key = publicKeyHex.toLowerCase();
-  const mark = pathMark(hops, mode);
-  if (staged.get(key) === mark) return;
+  if (staged.get(key) === pathMark(hops, "path")) return;
   if (!active) throw new Error("Radio not linked");
   if (!active.contacts.some((item) => hexOf(item.publicKey).toLowerCase() === key)) throw new Error("That contact is not on the radio");
   await withRadio(async () => {
-    await stageLocked(publicKeyHex, hops, mode);
+    await stageLocked(publicKeyHex, hops, "path");
   });
 }
 
