@@ -12,7 +12,6 @@ import {
   reliability,
   repeaterScore,
   reviseAck,
-  score,
   tryNext,
 } from "./book.ts";
 import { sampleBook, SCRIPTED_RETURNS } from "./sample.ts";
@@ -61,7 +60,6 @@ describe("path book", () => {
     const book = sampleBook();
     const [first, second, third] = rank(book.candidates);
     assert.equal(first?.id, "path-a4-1c-90");
-    assert.ok(score(first!) > score(second!));
     assert.equal(second?.id, "path-a4-90-77");
     assert.equal(third?.id, "path-a4-1c-90-77");
   });
@@ -175,6 +173,14 @@ describe("path book", () => {
     assert.equal(row?.attempts, 1);
     assert.equal(row?.acks, 1);
     assert.equal(row?.lastResult, "acked");
+  });
+
+  it("does not add an attempt when a late ack follows a newer success", () => {
+    const missed = applyAttempt(sampleBook(), "path-a4-90-77", "timeout", 50);
+    const newer = applyAttempt(missed, "path-a4-90-77", "acked", 60);
+    const row = reviseAck(newer, "path-a4-90-77", 70).candidates.find((candidate) => candidate.id === "path-a4-90-77");
+    assert.equal(row?.attempts, 2);
+    assert.equal(row?.acks, 2);
   });
 
   it("formats a hop line without the endpoints", () => {

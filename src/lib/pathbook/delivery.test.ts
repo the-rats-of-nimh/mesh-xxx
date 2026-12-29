@@ -24,37 +24,31 @@ function labels(steps: ReturnType<typeof deliveryPlan>): string[] {
 }
 
 describe("delivery plan", () => {
-  it("retries the only path four times, then floods", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["only"]), [], "imw")), [
-      "0:only",
-      "1:only",
-      "2:only",
-      "3:only",
-      "flood:0",
-    ]);
+  it("retries the only path three times, then floods", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["only"]))), ["0:only", "1:only", "2:only", "flood:3"]);
   });
 
-  it("round-robins a budget of four across the ranked paths", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c"]), [], "imw")), [
-      "0:a",
-      "1:b",
-      "2:c",
-      "3:a",
-      "flood:0",
-    ]);
+  it("round-robins the direct tries across the ranked paths", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["a", "b"]))), ["0:a", "1:b", "2:a", "flood:3"]);
   });
 
-  it("does not spend more than four attempts when more paths or retries are asked for", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c", "d", "e", "f"]), [], "imw", 8)), [
-      "0:a",
-      "1:b",
-      "2:c",
-      "3:d",
-      "flood:0",
-    ]);
+  it("does not spend more than three direct tries when more are asked for", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c", "d", "e", "f"]), 8)), ["0:a", "1:b", "2:c", "flood:3"]);
+  });
+
+  it("never repeats an attempt number, because a repeat is dropped as a duplicate packet", () => {
+    for (const count of [0, 1, 2, 3, 8]) {
+      for (const budget of [0, 1, 2, 3, 9]) {
+        const ids = Array.from({ length: count }, (_, index) => `p${index}`);
+        const attempts = deliveryPlan(book(ids), budget).map((step) => step.attempt);
+        assert.equal(new Set(attempts).size, attempts.length);
+        // Two bits on the air. A larger number would alias an earlier attempt's ack.
+        assert.ok(attempts.every((attempt) => attempt >= 0 && attempt <= 3));
+      }
+    }
   });
 
   it("floods once when nothing is stored", () => {
-    assert.deepEqual(deliveryPlan(book([]), [], "imw"), [{ kind: "flood", attempt: 0 }]);
+    assert.deepEqual(deliveryPlan(book([])), [{ kind: "flood", attempt: 0 }]);
   });
 });

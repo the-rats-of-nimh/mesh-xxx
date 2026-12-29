@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { IN_FLIGHT_CAP, ackTarget, afterMiss, inFlightCount, markAccepted, nextQueued, nextSenderTimestamp, planStep, settleStored } from "./outbox.ts";
-import type { Book, ChatMessage, DeskFile } from "./types.ts";
+import { applyAttempt, reflowBook } from "./book.ts";
+import { IN_FLIGHT_CAP, ackTarget, afterMiss, findAcked, inFlightCount, markAccepted, nextQueued, nextSenderTimestamp, planFor, planStep, settleStored } from "./outbox.ts";
+import type { Book, ChatMessage, DeskFile, SentTry } from "./types.ts";
 
 function text(partial: Partial<ChatMessage> & Pick<ChatMessage, "id">): ChatMessage {
   return {
@@ -44,6 +45,10 @@ function desk(books: Record<string, Book>): DeskFile {
   };
 }
 
+function sent(partial: Partial<SentTry>): SentTry {
+  return { pathId: null, route: "direct", sentAt: 0, ...partial };
+}
+
 describe("outbound queue", () => {
   it("sends the oldest queued text first, and a retry waits behind a newer one", () => {
     const file = desk({
@@ -72,23 +77,36 @@ describe("outbound queue", () => {
     assert.equal(second, first + 1);
   });
 
-  it("walks the book one transmission at a time", () => {
-    const page = book([]);
-    assert.equal(planStep(page, [], "imw", 0)?.step.kind, "direct");
-    assert.equal(planStep(page, [], "imw", 0)?.step.kind === "direct" && planStep(page, [], "imw", 0)?.directNumber, 1);
-    assert.equal(planStep(page, [], "imw", 4)?.step.kind, "flood");
-    assert.equal(planStep(page, [], "imw", 5), null);
+  it("walks the plan one transmission at a time", () => {
+    const plan = planFor(text({ id: "m" }), book([]));
+    assert.equal(planStep(plan, 0)?.step.kind, "direct");
+    assert.equal(planStep(plan, 0)?.directNumber, 1);
+    assert.equal(planStep(plan, 3)?.step.kind, "flood");
+    assert.equal(planStep(plan, 4), null);
+  });
+
+  it("keeps the first plan while each miss re-ranks the book", () => {
+    let page = reflowBook(book([], ["a", "b", "c"]));
+    const message = text({ id: "m", plan: planFor(text({ id: "m" }), page) });
+    const tried: string[] = [];
+    for (let count = 0; ; count += 1) {
+      const step = planStep(planFor(message, page), count)?.step;
+      if (!step) break;
+      tried.push(step.kind === "direct" ? step.pathId : "flood");
+      if (step.kind === "direct") page = applyAttempt(page, step.pathId, "timeout", count);
+    }
+    assert.deepEqual(tried, ["a", "b", "c", "flood"]);
   });
 
   it("puts a missed direct back on the tail and ends a flood", () => {
-    const missed = afterMiss(text({ id: "m", route: "direct", pathId: "a", sentCount: 1 }), { kind: "direct", pathId: "b", attempt: 1 }, 90);
+    const missed = afterMiss(text({ id: "m", route: "direct", pathId: "a", sentCount: 1, tries: [sent({ pathId: "a", ackCrc: 7 })] }), { kind: "direct", pathId: "b", attempt: 1 }, 90);
     assert.equal(missed.result, "queued");
     assert.equal(missed.queuedAt, 90);
-    assert.deepEqual(missed.missedPaths, ["a"]);
+    assert.deepEqual(missed.tries, [sent({ pathId: "a", ackCrc: 7, missed: true })]);
     const flooded = afterMiss(text({ id: "f", route: "flood", pathId: "a" }), null, 90);
     assert.equal(flooded.result, "flooded");
     assert.equal(flooded.pathId, null);
-    const stopped = afterMiss(text({ id: "r", route: "direct", pathId: "a", radioFlooded: true }), { kind: "flood", attempt: 0 }, 90);
+    const stopped = afterMiss(text({ id: "r", route: "direct", pathId: "a", radioFlooded: true }), { kind: "flood", attempt: 3 }, 90);
     assert.equal(stopped.result, "flooded");
     assert.equal(stopped.pathId, "a");
   });
@@ -104,13 +122,27 @@ describe("outbound queue", () => {
     assert.equal(queued.sending, undefined);
   });
 
-  it("credits the path the radio learned on a flood, and revises a direct that already missed", () => {
-    const direct = ackTarget(text({ id: "d", route: "direct", pathId: "b", missedPaths: ["a"] }), "a", 2);
-    assert.deepEqual(direct, { kind: "path", pathId: "a", revise: true });
-    const flood = ackTarget(text({ id: "f", route: "flood", missedPaths: ["a"] }), "learned", 2);
-    assert.deepEqual(flood, { kind: "path", pathId: "learned", revise: false });
-    const fresh = ackTarget(text({ id: "n", route: "flood" }), null, 0);
-    assert.deepEqual(fresh, { kind: "new-direct" });
+  it("matches an ack to the try that sent it, even after a retry or a timeout", () => {
+    const tries = [sent({ pathId: "a", ackCrc: 11, missed: true }), sent({ pathId: "b", ackCrc: 0xffffffff })];
+    for (const result of ["queued", "pending", "timeout", "flooded"] as const) {
+      const file = desk({ ada: book([text({ id: "m", result, tries })]) });
+      assert.equal(findAcked(file, 11)?.tried.pathId, "a");
+      assert.equal(findAcked(file, -1)?.tried.pathId, "b");
+      assert.equal(findAcked(file, 12), null);
+    }
+    const done = desk({ ada: book([text({ id: "m", result: "acked", tries })]) });
+    assert.equal(findAcked(done, 11), null);
+  });
+
+  it("credits the path the acked try used, and revises it only if that try was scored as a miss", () => {
+    assert.deepEqual(ackTarget(sent({ pathId: "a", missed: true }), "b", 2), { kind: "path", pathId: "a", revise: true });
+    assert.deepEqual(ackTarget(sent({ pathId: "b" }), "a", 2), { kind: "path", pathId: "b", revise: false });
+  });
+
+  it("credits a flood only to the path it taught the radio, never to a direct try that missed", () => {
+    assert.deepEqual(ackTarget(sent({ route: "flood" }), "learned", 2), { kind: "path", pathId: "learned", revise: false });
+    assert.deepEqual(ackTarget(sent({ route: "flood" }), null, 2), { kind: "none" });
+    assert.deepEqual(ackTarget(sent({ route: "flood" }), null, 0), { kind: "new-direct" });
   });
 
   it("records the ack hash on the accepted text and advances the try count", () => {
@@ -122,7 +154,10 @@ describe("outbound queue", () => {
       ackUntil: 40,
       sentAt: 10,
       radioFlooded: false,
+      plan: [{ kind: "direct", pathId: "a", attempt: 0 }],
     });
+    assert.deepEqual(accepted.tries, [sent({ pathId: "a", ackCrc: 9, sentAt: 10 })]);
+    assert.equal(accepted.plan?.length, 1);
     assert.equal(accepted.result, "pending");
     assert.equal(accepted.ackCrc, 9);
     assert.equal(accepted.sentCount, 2);

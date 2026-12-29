@@ -117,8 +117,6 @@ export type RadioEvents = {
   onHeard?: (nodes: HeardNode[]) => void;
   /** SEND_CONFIRMED. The payload is only the ack hash. */
   onAck?: (crc: number) => void;
-  /** The contact's outbound path changed while a send may still be waiting. */
-  onPathHint?: (publicKeyHex: string) => void;
 };
 
 export type RepeaterHealth = {
@@ -732,7 +730,6 @@ export async function openRadio(via: RadioVia, handlers: RadioEvents, restore = 
     const publicKey = (payload as { publicKey?: Uint8Array }).publicKey;
     if (!publicKey || !active) return;
     const hex = hexOf(publicKey);
-    events?.onPathHint?.(hex);
     void refreshPath(hex);
   });
   connection.on(mesh.Constants.PushCodes.SendConfirmed, (payload: unknown) => {

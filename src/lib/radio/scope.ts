@@ -1,7 +1,8 @@
 const SCOPE_PACKET = 0x1c;
 
+/** Case is kept: the firmware hashes the name as written, so #IMW and #imw are different regions. */
 export function normalizeRegion(raw: string): string {
-  return raw.trim().replace(/^#+/, "").toLowerCase();
+  return raw.trim().replace(/^#+/, "");
 }
 
 /** A default-scope frame is either just the code, or the code plus a 31-byte name. */

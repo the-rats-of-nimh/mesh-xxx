@@ -1,6 +1,5 @@
-import { deliveryPlan, type DeliveryStep } from "./delivery.ts";
-import type { Book, ChatMessage, DeskFile, Repeater } from "./types.ts";
-import { ackCredit, ackWasMiss } from "../radio/ack.ts";
+import { deliveryPlan } from "./delivery.ts";
+import type { Book, ChatMessage, DeliveryStep, DeskFile, SentTry } from "./types.ts";
 
 /** The companion keeps eight expected acks. A ninth send overwrites the oldest. */
 export const IN_FLIGHT_CAP = 8;
@@ -56,13 +55,15 @@ export function nextQueued(desk: DeskFile, busy: ReadonlySet<string>): Outbound 
   return queued[0] ?? null;
 }
 
+/** The routes for this text. Fixed once the radio has accepted it, so scoring a miss cannot reorder the rest. */
+export function planFor(message: ChatMessage, book: Book): DeliveryStep[] {
+  return message.plan ?? deliveryPlan(book);
+}
+
 export function planStep(
-  book: Book,
-  repeaters: Repeater[],
-  region: string,
+  plan: DeliveryStep[],
   sentCount: number,
 ): { step: DeliveryStep; directs: number; directNumber: number } | null {
-  const plan = deliveryPlan(book, repeaters, region);
   const step = plan[sentCount];
   if (!step) return null;
   const directs = plan.filter((item) => item.kind === "direct").length;
@@ -80,6 +81,7 @@ export function markAccepted(
     ackUntil: number;
     sentAt: number;
     radioFlooded: boolean;
+    plan: DeliveryStep[];
   },
 ): ChatMessage {
   return {
@@ -94,19 +96,33 @@ export function markAccepted(
     sentAt: patch.sentAt,
     radioFlooded: patch.radioFlooded || undefined,
     sentCount: (message.sentCount ?? 0) + 1,
+    plan: patch.plan,
+    tries: [
+      ...(message.tries ?? []),
+      {
+        ackCrc: patch.ackCrc,
+        pathId: patch.radioFlooded ? null : patch.pathId,
+        route: patch.radioFlooded ? "flood" : patch.route,
+        sentAt: patch.sentAt,
+      },
+    ],
   };
+}
+
+/** The latest try was scored as a miss. */
+export function markMissed(tries: SentTry[] | undefined): SentTry[] | undefined {
+  return tries?.map((item, index) => (index === tries.length - 1 ? { ...item, missed: true } : item));
 }
 
 /** A miss either waits at the tail for another route, or the text is finished. */
 export function afterMiss(message: ChatMessage, next: DeliveryStep | null, now: number): ChatMessage {
   const stop = message.route === "flood" || message.radioFlooded === true || next == null;
   if (!stop && message.route === "direct") {
-    const missed = message.pathId ? [...new Set([...(message.missedPaths ?? []), message.pathId])] : [...(message.missedPaths ?? [])];
     return {
       ...message,
       result: "queued",
       queuedAt: now,
-      missedPaths: missed,
+      tries: markMissed(message.tries),
       ackCrc: undefined,
       ackUntil: undefined,
       radioFlooded: undefined,
@@ -125,19 +141,26 @@ export function afterMiss(message: ChatMessage, next: DeliveryStep | null, now: 
   };
 }
 
-export function ackTarget(message: ChatMessage, learnedId: string | null, candidateCount: number): AckTarget {
-  const missed = message.missedPaths ?? [];
-  const tried = message.pathId ? [...missed, message.pathId] : [...missed];
-  if (message.route !== "flood") {
-    const pathId = ackCredit(tried, message.pathId, learnedId);
-    if (!pathId) return { kind: "none" };
-    return { kind: "path", pathId, revise: ackWasMiss(pathId, missed) };
+/** The text and the exact try an ack answers. Earlier tries still count after a retry or a timeout. */
+export function findAcked(desk: DeskFile, crc: number): { contactId: string; message: ChatMessage; tried: SentTry } | null {
+  const want = crc >>> 0;
+  for (const [contactId, book] of Object.entries(desk.books)) {
+    for (const message of book.messages) {
+      if (message.from !== "me" || message.result === "acked") continue;
+      const tried = message.tries?.find((item) => item.ackCrc != null && item.ackCrc >>> 0 === want);
+      if (tried) return { contactId, message, tried };
+    }
   }
-  if (learnedId) return { kind: "path", pathId: learnedId, revise: missed.includes(learnedId) };
-  if (missed.length === 0 && candidateCount === 0) return { kind: "new-direct" };
-  const last = missed.at(-1);
-  if (last) return { kind: "path", pathId: last, revise: true };
-  return { kind: "none" };
+  return null;
+}
+
+/** A direct ack credits the path that try used. A flood ack credits only the path the radio learned from it. */
+export function ackTarget(tried: SentTry, learnedId: string | null, candidateCount: number): AckTarget {
+  if (tried.route === "direct") {
+    return tried.pathId ? { kind: "path", pathId: tried.pathId, revise: tried.missed === true } : { kind: "none" };
+  }
+  if (learnedId) return { kind: "path", pathId: learnedId, revise: false };
+  return candidateCount === 0 ? { kind: "new-direct" } : { kind: "none" };
 }
 
 /** A reload can still match an ack the radio has not pushed yet. Anything else pending is over. */

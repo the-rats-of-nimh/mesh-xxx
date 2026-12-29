@@ -9,18 +9,6 @@ export function pathIdFor(hops: Hop[]): string {
   return `path-${signature(hops)}`;
 }
 
-/** Higher is preferred. Acked beats untried beats a recent timeout. Fewer hops win ties inside a tier. */
-export function score(candidate: Candidate): number {
-  const hopPenalty = candidate.hops.length * 10;
-  if (candidate.lastResult === "acked") {
-    return 300 - hopPenalty + Math.min(candidate.acks, 9);
-  }
-  if (candidate.lastResult === "untried") {
-    return 200 - hopPenalty;
-  }
-  return 100 - hopPenalty + Math.min(candidate.acks, 5);
-}
-
 export function rank(candidates: Candidate[]): Candidate[] {
   return [...candidates].sort((a, b) => {
     const delta = reliability(b).score - reliability(a).score;
@@ -285,6 +273,11 @@ export function lineUp(candidates: Candidate[], queue?: string[]): Candidate[] {
   return order;
 }
 
+/** The path a send tries first. */
+export function firstTry(book: Book): Candidate | null {
+  return lineUp(book.candidates, book.queue)[0] ?? null;
+}
+
 /** Locked paths keep their slot. Everyone else fills the gaps by score. */
 export function reflowBook(book: Book): Book {
   const current = lineUp(book.candidates, book.queue);
@@ -365,7 +358,7 @@ export function applyAttempt(
 /** The send was counted as a miss, then the ack showed up. Correct that try instead of adding another. */
 export function reviseAck(book: Book, pathId: string, at: number): Book {
   const candidate = book.candidates.find((item) => item.id === pathId);
-  if (!candidate || candidate.lastResult !== "timeout") return applyAttempt(book, pathId, "acked", at);
+  if (!candidate || candidate.acks >= candidate.attempts) return applyAttempt(book, pathId, "acked", at);
   return reflowBook({
     ...book,
     candidates: book.candidates.map((item) =>

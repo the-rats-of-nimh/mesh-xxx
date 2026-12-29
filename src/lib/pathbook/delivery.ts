@@ -1,16 +1,19 @@
 import { lineUp } from "./book.ts";
-import { isOpen } from "./regions.ts";
-import type { Book, Repeater } from "./types.ts";
+import type { Book, DeliveryStep } from "./types.ts";
 
-/** The air format stores the attempt in two bits, so a fifth try is not a new packet. */
-export const RETRY_BUDGET = 4;
+export type { DeliveryStep } from "./types.ts";
 
-export type DeliveryStep = { kind: "direct"; pathId: string; attempt: number } | { kind: "flood"; attempt: number };
+/**
+ * The attempt has two bits in every firmware, so a text gets four distinct packets. Three are direct.
+ * The flood needs the fourth: repeating an attempt number repeats the packet, and every node that
+ * already handled it drops it as a duplicate.
+ */
+export const DIRECT_BUDGET = 3;
 
-/** Tries the book from the top. Locked slots stay put. At most four tries, then one flood. */
-export function deliveryPlan(book: Book, repeaters: Repeater[], region: string, budget = RETRY_BUDGET): DeliveryStep[] {
-  const cap = Math.min(RETRY_BUDGET, Math.max(0, Math.floor(budget)));
-  const open = lineUp(book.candidates, book.queue).filter((candidate) => isOpen(candidate, repeaters, region));
+/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most three tries, then one flood. */
+export function deliveryPlan(book: Book, budget = DIRECT_BUDGET): DeliveryStep[] {
+  const cap = Math.min(DIRECT_BUDGET, Math.max(0, Math.floor(budget)));
+  const open = lineUp(book.candidates, book.queue);
   if (open.length === 0 || cap === 0) return [{ kind: "flood", attempt: 0 }];
   const directs: DeliveryStep[] = [];
   for (let attempt = 0; attempt < cap; attempt += 1) {
@@ -18,5 +21,5 @@ export function deliveryPlan(book: Book, repeaters: Repeater[], region: string, 
     if (!path) break;
     directs.push({ kind: "direct", pathId: path.id, attempt });
   }
-  return [...directs, { kind: "flood", attempt: cap < RETRY_BUDGET ? cap : 0 }];
+  return [...directs, { kind: "flood", attempt: directs.length }];
 }

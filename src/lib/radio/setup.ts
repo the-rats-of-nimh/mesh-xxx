@@ -35,8 +35,8 @@ export type SetupDraft = {
 export function cleanSetup(draft: SetupDraft): { ok: true; setup: RadioSetup } | { ok: false; error: string } {
   const name = draft.name.trim();
   if (!name || name.length > 31) return { ok: false, error: "The name has to be 1 to 31 characters." };
-  const region = draft.region.trim().replace(/^#+/, "").toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]{0,14}$/.test(region)) return { ok: false, error: "The region looks wrong." };
+  const region = draft.region.trim().replace(/^#+/, "");
+  if (!/^[a-z0-9][a-z0-9-]{0,14}$/i.test(region)) return { ok: false, error: "The region looks wrong." };
   const freqKhz = hzFrom(draft.mhz, 1000);
   if (freqKhz == null || freqKhz < 300_000 || freqKhz > 960_000) return { ok: false, error: "Frequency has to be in MHz." };
   const bwHz = hzFrom(draft.bwKhz, 1000);
@@ -73,7 +73,7 @@ export function setupVerdict(self: RadioSelf | undefined, region: string, expect
   if (radio.freqHz !== expected.freqHz || radio.bwHz !== expected.bwHz || radio.sf !== expected.sf || radio.cr !== expected.cr) {
     problems.push(describeRadio(self) || "The radio settings did not stick.");
   }
-  if (region.trim().toLowerCase() !== expected.region) problems.push(`Region is ${region || "unset"}, not ${expected.region}.`);
+  if (region.trim() !== expected.region) problems.push(`Region is ${region || "unset"}, not ${expected.region}.`);
   if (problems.length > 0) return problems.join(" ");
   return `Ready. ${describeRadio(self)} Region ${expected.region}.`;
 }

@@ -33,6 +33,19 @@ export type TraceAttempt = {
 
 export type Delivery = "queued" | "pending" | "acked" | "timeout" | "flooded";
 
+export type DeliveryStep = { kind: "direct"; pathId: string; attempt: number } | { kind: "flood"; attempt: number };
+
+/** One transmission the radio accepted. Each attempt has its own ack hash, so an ack names the try it answers. */
+export type SentTry = {
+  ackCrc?: number;
+  /** Null for a flood, which has no chosen path. */
+  pathId: string | null;
+  route: "direct" | "flood";
+  sentAt: number;
+  /** Already scored as a miss. A late ack revises that try instead of adding one. */
+  missed?: boolean;
+};
+
 export type ChatMessage = {
   id: string;
   from: "me" | "them";
@@ -46,9 +59,11 @@ export type ChatMessage = {
   sentCount?: number;
   /** When this message may next use the radio. A retry moves behind texts typed since. */
   queuedAt?: number;
-  /** Paths already scored as a miss. A late ack revises that try instead of adding one. */
-  missedPaths?: string[];
-  /** Ack hash from SENT. The radio pushes only this, so the message has to remember it. */
+  /** Routes fixed when the radio first accepts this text. Re-ranking the book does not change them. */
+  plan?: DeliveryStep[];
+  /** Every accepted transmission of this text, oldest first. Kept so a late ack can still be matched. */
+  tries?: SentTry[];
+  /** Ack hash of the latest try, while its wait is running. */
   ackCrc?: number;
   /** Absolute time the ack wait ends. */
   ackUntil?: number;

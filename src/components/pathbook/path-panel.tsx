@@ -2,9 +2,8 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { createPortal } from "react-dom";
 import { Info, Lock, LockOpen } from "lucide-react";
 import { Button, lit } from "@/components/ui/button";
-import { findCandidate, lineUp, reliability, repeaterScore, type Reliability } from "@/lib/pathbook/book";
+import { findCandidate, firstTry, lineUp, reliability, repeaterScore, type Reliability } from "@/lib/pathbook/book";
 import { ROUTE_HEX, ROUTE_SWATCH, routeColorIndex } from "@/lib/pathbook/colors";
-import { blockedBy, firstTry } from "@/lib/pathbook/regions";
 import { nodeAt } from "@/lib/pathbook/geo";
 import { useActiveBook, useDesk } from "@/lib/pathbook/store";
 import { TraceResult } from "@/components/pathbook/trace-builder";
@@ -353,8 +352,6 @@ function CandidateRow({
   lead,
   radio,
   selected,
-  blocked,
-  region,
   fromName,
   toName,
   repeaters,
@@ -372,8 +369,6 @@ function CandidateRow({
   lead: boolean;
   radio: boolean;
   selected: boolean;
-  blocked: string | null;
-  region: string;
   fromName: string;
   toName: string;
   repeaters: Repeater[];
@@ -417,7 +412,6 @@ function CandidateRow({
       className={cn(
         "cursor-pointer rounded-lg border px-3 py-3",
         selected ? "border-foreground/25 bg-muted" : "border-border bg-card",
-        blocked ? "opacity-60" : "",
       )}
     >
       <div className="flex items-start justify-between gap-3">
@@ -472,11 +466,6 @@ function CandidateRow({
         <span className={resultClass(candidate.lastResult)}>{resultText(candidate.lastResult)}</span>
         {lead ? <span className="text-foreground">First try</span> : null}
         {radio ? <span>Latest return</span> : null}
-        {blocked ? (
-          <span className="text-bad">
-            Refuses {region} · {blocked}
-          </span>
-        ) : null}
         <span className="inline-flex items-center gap-2 tabular-nums">
           <span>
             {candidate.acks}/{candidate.attempts} acked
@@ -529,7 +518,7 @@ export function PathPanel() {
   const committed = findCandidate(book, book.committedId);
   const diverged = latest && committed && latest.id !== committed.id;
   const highlighted = playback?.phase === "direct" && playback.pathId ? playback.pathId : (viewedId ?? ordered[0]?.id ?? null);
-  const firstOpen = firstTry(book, repeaters, region);
+  const firstOpen = firstTry(book);
 
   if (mode === "repeaters") return <NeighborColumn />;
 
@@ -549,7 +538,7 @@ export function PathPanel() {
       <section className="flex flex-col gap-3">
         <h3 className="text-xs font-medium tracking-wide text-subtle uppercase">Candidates</h3>
         <p className="text-xs text-pretty text-subtle">
-          The number is reliability, from 1 to 100. Sends start at the top. Click a number to move a path. Lock it to keep that spot. Four tries at most, reusing the same message. A missed ack is another try, not a second copy. Then it floods once.
+          The number is reliability, from 1 to 100. Sends start at the top. Click a number to move a path. Lock it to keep that spot. Three tries at most, in the order set when the message is first sent. If none is acked, it floods once.
         </p>
         <ol className="flex flex-col gap-2">
           {ordered.map((candidate, index) => (
@@ -562,8 +551,6 @@ export function PathPanel() {
               lead={candidate.id === firstOpen?.id}
               selected={candidate.id === highlighted}
               radio={candidate.id === book.radioSlotId}
-              blocked={blockedBy(candidate.hops, repeaters, region)}
-              region={region || "the radio's region"}
               fromName={fromName}
               toName={toName}
               repeaters={repeaters}
@@ -612,6 +599,7 @@ export function PathPanel() {
               disabled={!linked}
               className="h-11 min-w-0 flex-1 rounded-md border border-border bg-card px-3 text-sm outline-none placeholder:text-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               autoComplete="off"
+              autoCapitalize="none"
             />
             <Button
               type="submit"

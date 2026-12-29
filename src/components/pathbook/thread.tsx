@@ -1,8 +1,7 @@
 import { Eye, Send } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, lit, litIcon } from "@/components/ui/button";
-import { findCandidate } from "@/lib/pathbook/book";
-import { firstTry } from "@/lib/pathbook/regions";
+import { findCandidate, firstTry } from "@/lib/pathbook/book";
 import { bubblePaint } from "@/lib/pathbook/bubble";
 import { useActiveBook, useDesk } from "@/lib/pathbook/store";
 import type { ChatMessage } from "@/lib/pathbook/types";
@@ -37,11 +36,9 @@ export function Thread() {
   const linked = useDesk((state) => state.radio.phase === "linked");
   const offline = !linked;
   const paint = bubblePaint(useDesk((state) => state.desk.user?.bubble));
-  const repeaters = useDesk((state) => state.desk.repeaters);
-  const region = useDesk((state) => state.desk.trafficRegion);
   const [draft, setDraft] = useState("");
   const end = useRef<HTMLLIElement>(null);
-  const lead = firstTry(book, repeaters, region);
+  const lead = firstTry(book);
   const hopCount = lead?.hops.length ?? 0;
 
   useEffect(() => {
