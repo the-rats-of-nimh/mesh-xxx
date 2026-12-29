@@ -15,6 +15,8 @@ export type Candidate = {
   acks: number;
   lastResult: PathResult;
   lastTriedAt: number | null;
+  /** Results that still count, already faded to `at`. The totals above never fade and are only shown. */
+  recent?: { acks: number; misses: number; at: number };
   /** Seconds to wait for an ack before the next route. Absent means the suggested wait. */
   ackWaitSec?: number;
   /** SNR in dB for each hop, from a completed trace. Same order as hops. */

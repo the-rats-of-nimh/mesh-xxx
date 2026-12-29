@@ -9,9 +9,10 @@ export function pathIdFor(hops: Hop[]): string {
   return `path-${signature(hops)}`;
 }
 
-export function rank(candidates: Candidate[]): Candidate[] {
+export function rank(candidates: Candidate[], now = Date.now()): Candidate[] {
+  const scores = new Map(candidates.map((candidate) => [candidate.id, successRate(candidate, now)]));
   return [...candidates].sort((a, b) => {
-    const delta = reliability(b).score - reliability(a).score;
+    const delta = scores.get(b.id)! - scores.get(a.id)!;
     if (delta !== 0) return delta;
     if (a.id < b.id) return -1;
     if (a.id > b.id) return 1;
@@ -19,93 +20,60 @@ export function rank(candidates: Candidate[]): Candidate[] {
   });
 }
 
-export type ScoreFactor = {
-  label: string;
-  detail: string;
-  points: number | null;
-};
+/** A result counts half as much after this long, because the mesh and your position change. */
+export const HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** Starting guess for each link before a route has results: one per hop, plus the last leg to the contact. */
+const LINK_GUESS = 0.9;
+
+/** How many results the starting guess is worth. */
+const GUESS_WEIGHT = 2;
+
+function guess(candidate: Candidate): number {
+  return LINK_GUESS ** (candidate.hops.length + 1);
+}
+
+/** Acks and misses, faded to now. Books saved before fading existed start from their totals. */
+function recentResults(candidate: Candidate, now: number): { acks: number; misses: number; at: number } {
+  const saved = candidate.recent ?? {
+    acks: candidate.acks,
+    misses: Math.max(0, candidate.attempts - candidate.acks),
+    at: candidate.lastTriedAt ?? now,
+  };
+  const keep = 0.5 ** (Math.max(0, now - saved.at) / HALF_LIFE_MS);
+  return { acks: saved.acks * keep, misses: saved.misses * keep, at: Math.max(now, saved.at) };
+}
+
+/** Estimated chance that a send on this path is acked, from 0 to 1. */
+export function successRate(candidate: Candidate, now = Date.now()): number {
+  const { acks, misses } = recentResults(candidate, now);
+  return (acks + guess(candidate) * GUESS_WEIGHT) / (acks + misses + GUESS_WEIGHT);
+}
 
 export type Reliability = {
   score: number;
-  counted: ScoreFactor[];
-  pending: ScoreFactor[];
+  factors: { label: string; detail: string }[];
 };
 
-const TRACE_FACTORS: ScoreFactor[] = [
-  {
-    label: "Weakest hop SNR",
-    detail: "A trace reports the SNR of each hop. Below the spreading-factor floor, that hop never hears the packet.",
-    points: null,
-  },
-  {
-    label: "Margin over the floor",
-    detail: "SF7 needs about −7.5 dB. Under 3 dB of margin is a weak hop.",
-    points: null,
-  },
-  {
-    label: "Noise floor",
-    detail: "A trace does not carry this. Worse than about −100 dBm means the repeater is going deaf.",
-    points: null,
-  },
-  {
-    label: "Transmit queue",
-    detail: "A trace does not carry this. A full queue drops the newest packet instead of sending it.",
-    points: null,
-  },
-  {
-    label: "Duty cycle left",
-    detail: "A trace does not carry this. A spent transmit budget means the repeater stays quiet.",
-    points: null,
-  },
-];
-
-function tracePoints(snrs: number[] | undefined): ScoreFactor[] {
-  if (!snrs || snrs.length === 0) return [];
-  const weakest = Math.min(...snrs);
-  const margin = weakest + 7.5;
-  const snr = weakest >= 5 ? 8 : weakest >= 0 ? 4 : weakest >= -5 ? 0 : weakest >= -8 ? -8 : -16;
-  const marginPoints = margin >= 10 ? 6 : margin >= 3 ? 2 : margin >= 0 ? -4 : -10;
-  return [
-    {
-      label: "Weakest hop SNR",
-      detail: `${weakest.toFixed(1)} dB, the worst hop on the last trace.`,
-      points: snr,
-    },
-    {
-      label: "Margin over the floor",
-      detail: `${margin.toFixed(1)} dB above the SF7 floor of −7.5 dB.`,
-      points: marginPoints,
-    },
-  ];
-}
-
-/** 1–100. ACK history and hop count are always counted. A trace adds SNR and margin, and can lower the score. */
-export function reliability(candidate: Candidate): Reliability {
-  const history = (candidate.lastResult === "acked" ? 58 : candidate.lastResult === "untried" ? 36 : 16) + Math.min(candidate.acks, 8) * 2;
-  const hopPoints = Math.max(0, 34 - candidate.hops.length * 6);
-  const historyDetail =
-    candidate.attempts === 0
-      ? "Not tried yet."
-      : `${candidate.acks} of ${candidate.attempts} acked. Last result ${candidate.lastResult}.`;
-  const fromTrace = tracePoints(candidate.trace?.snrs);
-  const counted: ScoreFactor[] = [
-    { label: "ACK history", detail: historyDetail, points: history },
-    {
-      label: "Hop count",
-      detail:
-        candidate.hops.length === 0
-          ? "Direct. The other radio is in range, with no repeater in between."
-          : `${candidate.hops.length} ${candidate.hops.length === 1 ? "hop" : "hops"}. Each hop is another chance to miss.`,
-      points: hopPoints,
-    },
-    ...fromTrace,
-  ];
-  const used = new Set(fromTrace.map((factor) => factor.label));
-  const sum = counted.reduce((total, factor) => total + (factor.points ?? 0), 0);
+/** The success rate as 1–100, and what it was worked out from. */
+export function reliability(candidate: Candidate, now = Date.now()): Reliability {
+  const { acks, misses } = recentResults(candidate, now);
+  const hops = candidate.hops.length;
   return {
-    score: Math.max(1, Math.min(100, sum)),
-    counted,
-    pending: TRACE_FACTORS.filter((factor) => !used.has(factor.label)),
+    score: hold(successRate(candidate, now) * 100),
+    factors: [
+      {
+        label: "Recent acks",
+        detail:
+          candidate.attempts === 0
+            ? "Not tried yet, so the score is only the starting guess."
+            : `Counts as ${acks.toFixed(1)} acked and ${misses.toFixed(1)} missed. A result loses half its weight every 3 days. In total, ${candidate.acks} of ${candidate.attempts} were acked.`,
+      },
+      {
+        label: "Starting guess",
+        detail: `${Math.round(guess(candidate) * 100)}% for ${hops === 0 ? "a direct path" : `${hops} ${hops === 1 ? "hop" : "hops"}`}. It counts as ${GUESS_WEIGHT} results, so real ones soon outweigh it.`,
+      },
+    ],
   };
 }
 
@@ -166,10 +134,10 @@ export function findCandidate(book: Book, id: string | null): Candidate | null {
   return book.candidates.find((candidate) => candidate.id === id) ?? null;
 }
 
-function withinLimit(candidates: Candidate[], keep: Set<string>): Candidate[] {
+function withinLimit(candidates: Candidate[], keep: Set<string>, now: number): Candidate[] {
   let next = candidates;
   while (next.length > PATH_LIMIT) {
-    const drop = [...rank(next)].reverse().find((candidate) => !keep.has(candidate.id));
+    const drop = rank(next, now).reverse().find((candidate) => !keep.has(candidate.id));
     if (!drop) break;
     next = next.filter((candidate) => candidate.id !== drop.id);
   }
@@ -202,11 +170,11 @@ export function recordReturn(book: Book, hops: Hop[], heardAt: number): Book {
         },
       ];
   const keep = new Set([id, book.committedId].filter((value): value is string => Boolean(value)));
-  const candidates = withinLimit(added, keep);
+  const candidates = withinLimit(added, keep, heardAt);
   return {
     ...book,
     candidates,
-    queue: book.queue ? lineUp(candidates, book.queue).map((candidate) => candidate.id) : book.queue,
+    queue: book.queue ? lineUp(candidates, book.queue, heardAt).map((candidate) => candidate.id) : book.queue,
     radioSlotId: id,
     committedId: book.committedId ?? id,
     returnsLogged: book.returnsLogged + 1,
@@ -249,11 +217,11 @@ export function peekNext(book: Book): Candidate | null {
   return findCandidate(drafted, drafted.committedId);
 }
 
-function insertByScore(order: Candidate[], newbie: Candidate): Candidate[] {
-  const score = reliability(newbie).score;
+function insertByScore(order: Candidate[], newbie: Candidate, now: number): Candidate[] {
+  const rate = successRate(newbie, now);
   let at = 0;
   for (let index = 0; index < order.length; index += 1) {
-    if (reliability(order[index]!).score >= score) at = index + 1;
+    if (successRate(order[index]!, now) >= rate) at = index + 1;
   }
   while (order[at]?.locked) at += 1;
   const next = order.slice();
@@ -261,14 +229,14 @@ function insertByScore(order: Candidate[], newbie: Candidate): Candidate[] {
   return next;
 }
 
-export function lineUp(candidates: Candidate[], queue?: string[]): Candidate[] {
+export function lineUp(candidates: Candidate[], queue?: string[], now = Date.now()): Candidate[] {
   const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]));
-  if (!queue) return rank(candidates);
+  if (!queue) return rank(candidates, now);
   const listed = queue.filter((id) => byId.has(id));
   let order = listed.map((id) => byId.get(id)!);
-  for (const candidate of rank(candidates)) {
+  for (const candidate of rank(candidates, now)) {
     if (listed.includes(candidate.id)) continue;
-    order = insertByScore(order, candidate);
+    order = insertByScore(order, candidate, now);
   }
   return order;
 }
@@ -279,14 +247,14 @@ export function firstTry(book: Book): Candidate | null {
 }
 
 /** Locked paths keep their slot. Everyone else fills the gaps by score. */
-export function reflowBook(book: Book): Book {
-  const current = lineUp(book.candidates, book.queue);
+export function reflowBook(book: Book, now = Date.now()): Book {
+  const current = lineUp(book.candidates, book.queue, now);
   const slots: Array<Candidate | undefined> = new Array(current.length);
   for (let index = 0; index < current.length; index += 1) {
     const candidate = current[index];
     if (candidate?.locked) slots[index] = candidate;
   }
-  const unlocked = rank(current.filter((candidate) => !candidate.locked));
+  const unlocked = rank(current.filter((candidate) => !candidate.locked), now);
   let cursor = 0;
   for (let index = 0; index < slots.length; index += 1) {
     if (slots[index]) continue;
@@ -326,7 +294,7 @@ export function resetAckStats(book: Book, id: string): Book {
     ...book,
     candidates: book.candidates.map((candidate) =>
       candidate.id === id
-        ? { ...candidate, attempts: 0, acks: 0, lastResult: "untried" as const, lastTriedAt: null }
+        ? { ...candidate, attempts: 0, acks: 0, lastResult: "untried" as const, lastTriedAt: null, recent: undefined }
         : candidate,
     ),
   });
@@ -339,30 +307,34 @@ export function applyAttempt(
   at: number,
 ): Book {
   if (!book.candidates.some((candidate) => candidate.id === pathId)) return book;
-  return reflowBook({
-    ...book,
-    candidates: book.candidates.map((candidate) =>
-      candidate.id === pathId
-        ? {
-            ...candidate,
-            attempts: candidate.attempts + 1,
-            acks: candidate.acks + (result === "acked" ? 1 : 0),
-            lastResult: result,
-            lastTriedAt: at,
-          }
-        : candidate,
-    ),
+  const acked = result === "acked" ? 1 : 0;
+  const candidates = book.candidates.map((candidate) => {
+    if (candidate.id !== pathId) return candidate;
+    const recent = recentResults(candidate, at);
+    return {
+      ...candidate,
+      attempts: candidate.attempts + 1,
+      acks: candidate.acks + acked,
+      lastResult: result,
+      lastTriedAt: at,
+      recent: { ...recent, acks: recent.acks + acked, misses: recent.misses + 1 - acked },
+    };
   });
+  return reflowBook({ ...book, candidates }, at);
 }
 
 /** The send was counted as a miss, then the ack showed up. Correct that try instead of adding another. */
 export function reviseAck(book: Book, pathId: string, at: number): Book {
   const candidate = book.candidates.find((item) => item.id === pathId);
   if (!candidate || candidate.acks >= candidate.attempts) return applyAttempt(book, pathId, "acked", at);
-  return reflowBook({
-    ...book,
-    candidates: book.candidates.map((item) =>
-      item.id === pathId ? { ...item, acks: item.acks + 1, lastResult: "acked" as const, lastTriedAt: at } : item,
-    ),
-  });
+  const recent = recentResults(candidate, at);
+  const moved = Math.min(1, recent.misses);
+  const revised: Candidate = {
+    ...candidate,
+    acks: candidate.acks + 1,
+    lastResult: "acked",
+    lastTriedAt: at,
+    recent: { ...recent, acks: recent.acks + moved, misses: recent.misses - moved },
+  };
+  return reflowBook({ ...book, candidates: book.candidates.map((item) => (item.id === pathId ? revised : item)) }, at);
 }

@@ -81,8 +81,8 @@ describe("outbound queue", () => {
     const plan = planFor(text({ id: "m" }), book([]));
     assert.equal(planStep(plan, 0)?.step.kind, "direct");
     assert.equal(planStep(plan, 0)?.directNumber, 1);
-    assert.equal(planStep(plan, 3)?.step.kind, "flood");
-    assert.equal(planStep(plan, 4), null);
+    assert.equal(planStep(plan, 2)?.step.kind, "flood");
+    assert.equal(planStep(plan, 3), null);
   });
 
   it("keeps the first plan while each miss re-ranks the book", () => {
@@ -95,7 +95,7 @@ describe("outbound queue", () => {
       tried.push(step.kind === "direct" ? step.pathId : "flood");
       if (step.kind === "direct") page = applyAttempt(page, step.pathId, "timeout", count);
     }
-    assert.deepEqual(tried, ["a", "b", "c", "flood"]);
+    assert.deepEqual(tried, ["a", "b", "flood"]);
   });
 
   it("puts a missed direct back on the tail and ends a flood", () => {
@@ -106,7 +106,7 @@ describe("outbound queue", () => {
     const flooded = afterMiss(text({ id: "f", route: "flood", pathId: "a" }), null, 90);
     assert.equal(flooded.result, "flooded");
     assert.equal(flooded.pathId, null);
-    const stopped = afterMiss(text({ id: "r", route: "direct", pathId: "a", radioFlooded: true }), { kind: "flood", attempt: 3 }, 90);
+    const stopped = afterMiss(text({ id: "r", route: "direct", pathId: "a", radioFlooded: true }), { kind: "flood", attempt: 2 }, 90);
     assert.equal(stopped.result, "flooded");
     assert.equal(stopped.pathId, "a");
   });

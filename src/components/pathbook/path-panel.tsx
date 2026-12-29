@@ -172,21 +172,9 @@ function InfoTip({ label, align = "start", children }: { label: string; align?: 
 function ScoreInfo({ report }: { report: Reliability }) {
   return (
     <InfoTip label="How this score was calculated" align="end">
-      <span className="block font-medium">Counted. The score is the sum, held between 1 and 100.</span>
+      <span className="block font-medium">Estimated chance that a send on this path is acked.</span>
       <ul className="mt-2 flex flex-col gap-2">
-        {report.counted.map((factor) => (
-          <li key={factor.label}>
-            <span className="font-medium">
-              {factor.label}
-              {factor.points != null ? ` · ${factor.points}` : ""}
-            </span>
-            <span className="mt-0.5 block text-pretty text-muted-foreground">{factor.detail}</span>
-          </li>
-        ))}
-      </ul>
-      <span className="mt-3 block font-medium">Not in a trace. Not counted.</span>
-      <ul className="mt-2 flex flex-col gap-2">
-        {report.pending.map((factor) => (
+        {report.factors.map((factor) => (
           <li key={factor.label}>
             <span className="font-medium">{factor.label}</span>
             <span className="mt-0.5 block text-pretty text-muted-foreground">{factor.detail}</span>
@@ -538,7 +526,7 @@ export function PathPanel() {
       <section className="flex flex-col gap-3">
         <h3 className="text-xs font-medium tracking-wide text-subtle uppercase">Candidates</h3>
         <p className="text-xs text-pretty text-subtle">
-          The number is reliability, from 1 to 100. Sends start at the top. Click a number to move a path. Lock it to keep that spot. Three tries at most, in the order set when the message is first sent. If none is acked, it floods once.
+          The score is the estimated chance of an ack, out of 100. Recent results count most. Sends start at the top. Click a position to move a path. Lock it to keep that spot. A message gets two tries, then floods once.
         </p>
         <ol className="flex flex-col gap-2">
           {ordered.map((candidate, index) => (

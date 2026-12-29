@@ -45,7 +45,7 @@ mock.module(new URL("../radio/link.ts", import.meta.url).href, {
     rememberedRadio: () => null,
     saveContactOnRadio: nothing,
     sendFloodAdvert: nothing,
-    // Each attempt gets its own ack hash, as on the radio: 100, 101, 102, 103.
+    // Each attempt gets its own ack hash, as on the radio: 100, 101, 102.
     sendOnRadio: async (_key: string, hops: { hash: string }[], _text: string, options: { attempt: number; mode: string }): Promise<SendAccept> => {
       sends.push({ hops: hops.map((hop) => hop.hash).join("-"), attempt: options.attempt, mode: options.mode });
       return { status: "sent", flooded: options.mode === "flood", ackCrc: 100 + options.attempt, estTimeout: 1000 };
@@ -118,13 +118,12 @@ describe("sending through the store", () => {
     mock.timers.reset();
   });
 
-  it("tries each ranked path once, then floods as a packet nobody has seen", async () => {
+  it("tries the best two paths, then floods as a packet nobody has seen", async () => {
     for (let round = 0; round < 4; round += 1) await wait(20_000);
     assert.deepEqual(sends, [
       { hops: "a1", attempt: 0, mode: "path" },
       { hops: "b2", attempt: 1, mode: "path" },
-      { hops: "c3", attempt: 2, mode: "path" },
-      { hops: "", attempt: 3, mode: "flood" },
+      { hops: "", attempt: 2, mode: "flood" },
     ]);
     assert.equal(message().result, "flooded");
   });
@@ -164,7 +163,7 @@ describe("sending through the store", () => {
     const kept = book().candidates.filter((candidate) => candidate.id !== "path-b2");
     useDesk.setState({ desk: { ...desk, books: { ada: { ...book(), candidates: kept, queue: undefined } } } });
     await wait(20_000);
-    assert.deepEqual(sends.map((item) => `${item.hops}:${item.attempt}`), ["a1:0", "c3:2"]);
+    assert.deepEqual(sends.map((item) => `${item.hops}:${item.attempt}`), ["a1:0", ":2"]);
   });
 
   it("restores a saved desk that contains a direct path", () => {

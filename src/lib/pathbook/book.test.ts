@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   applyAttempt,
   commitPath,
+  HALF_LIFE_MS,
   hopLine,
   PATH_LIMIT,
   pathIdFor,
@@ -11,39 +12,86 @@ import {
   recordReturn,
   reliability,
   repeaterScore,
+  resetAckStats,
   reviseAck,
+  successRate,
   tryNext,
 } from "./book.ts";
 import { sampleBook, SCRIPTED_RETURNS } from "./sample.ts";
-import type { PathResult } from "./types.ts";
+import type { Candidate, PathResult } from "./types.ts";
 
-describe("path book", () => {
-  it("scores reliability from 1 to 100 and leaves trace factors out", () => {
-    const book = sampleBook();
-    const acked = book.candidates.find((candidate) => candidate.lastResult === "acked");
-    const fresh = book.candidates.find((candidate) => candidate.lastResult === "untried");
-    assert.ok(acked && fresh);
-    const high = reliability(acked);
-    const low = reliability(fresh);
-    assert.ok(high.score > low.score);
-    assert.ok(high.score >= 1 && high.score <= 100);
-    assert.equal(high.pending.length, 5);
-    assert.equal(high.pending.every((factor) => factor.points === null), true);
-    assert.equal(
-      high.score,
-      Math.max(1, Math.min(100, high.counted.reduce((total, factor) => total + (factor.points ?? 0), 0))),
-    );
+const NOW = 1_800_000_000_000;
+
+function route(hops: number, acks: number, attempts: number, last: PathResult, lastTriedAt = NOW): Candidate {
+  return {
+    id: `path-${hops}-${acks}-${attempts}`,
+    hops: Array.from({ length: hops }, (_, index) => ({ hash: `a${index}`, name: `A${index}` })),
+    heardAt: 0,
+    attempts,
+    acks,
+    lastResult: last,
+    lastTriedAt: attempts === 0 ? null : lastTriedAt,
+  };
+}
+
+describe("success rate", () => {
+  const rate = (candidate: Candidate, now = NOW) => successRate(candidate, now);
+
+  it("does not let one result outweigh a long record", () => {
+    const proven = rate(route(2, 95, 100, "timeout"));
+    const poor = rate(route(2, 1, 20, "acked"));
+    const untried = rate(route(2, 0, 0, "untried"));
+    assert.ok(proven > untried);
+    assert.ok(untried > poor);
+    assert.ok(rate(route(2, 8, 8, "acked")) > rate(route(2, 8, 100, "acked")));
   });
 
-  it("lowers a route score when a trace shows a weak hop", () => {
-    const book = sampleBook();
-    const acked = book.candidates.find((candidate) => candidate.lastResult === "acked");
-    assert.ok(acked);
-    const plain = reliability(acked).score;
-    const weak = reliability({ ...acked, trace: { at: 1, snrs: [-12, -14] } }).score;
-    const strong = reliability({ ...acked, trace: { at: 1, snrs: [8, 6] } }).score;
-    assert.ok(weak < plain);
-    assert.ok(strong >= plain);
+  it("prefers fewer hops only until results say otherwise", () => {
+    assert.ok(rate(route(1, 0, 0, "untried")) > rate(route(3, 0, 0, "untried")));
+    assert.ok(rate(route(4, 9, 10, "acked")) > rate(route(1, 4, 10, "acked")));
+  });
+
+  it("fades old results back to the starting guess", () => {
+    const failed = route(1, 0, 6, "timeout");
+    const guess = rate(route(1, 0, 0, "untried"));
+    const later = [0, 1, 4, 20].map((lives) => rate(failed, NOW + lives * HALF_LIFE_MS));
+    assert.deepEqual(later, [...later].sort((a, b) => a - b));
+    assert.ok(later[0]! < guess / 2);
+    assert.ok(Math.abs(later[3]! - guess) < 0.001);
+  });
+
+  it("weighs a new result above one from a half-life ago", () => {
+    const start = { ...sampleBook(), candidates: [route(1, 0, 0, "untried")], queue: undefined };
+    const id = start.candidates[0]!.id;
+    const later = NOW + HALF_LIFE_MS;
+    const recovered = applyAttempt(applyAttempt(start, id, "timeout", NOW), id, "acked", later).candidates[0]!;
+    const declined = applyAttempt(applyAttempt(start, id, "acked", NOW), id, "timeout", later).candidates[0]!;
+    assert.deepEqual(recovered.recent, { acks: 1, misses: 0.5, at: later });
+    assert.ok(rate(recovered, later) > rate(declined, later));
+    assert.deepEqual([recovered.acks, recovered.attempts], [1, 2]);
+  });
+
+  it("a revised miss scores the same as an ack", () => {
+    const start = { ...sampleBook(), candidates: [route(1, 0, 0, "untried")], queue: undefined };
+    const id = start.candidates[0]!.id;
+    const revised = reviseAck(applyAttempt(start, id, "timeout", NOW), id, NOW).candidates[0]!;
+    const acked = applyAttempt(start, id, "acked", NOW).candidates[0]!;
+    assert.equal(rate(revised), rate(acked));
+  });
+
+  it("forgets faded results when the stats are reset", () => {
+    const start = { ...sampleBook(), candidates: [route(1, 0, 0, "untried")], queue: undefined };
+    const id = start.candidates[0]!.id;
+    const cleared = resetAckStats(applyAttempt(start, id, "timeout", NOW), id).candidates[0]!;
+    assert.equal(rate(cleared), rate(route(1, 0, 0, "untried")));
+  });
+});
+
+describe("path book", () => {
+  it("shows the success rate as a score from 1 to 100", () => {
+    assert.equal(reliability(route(0, 0, 0, "untried"), NOW).score, 90);
+    assert.equal(reliability(route(1, 0, 500, "timeout"), NOW).score, 1);
+    assert.equal(reliability(route(1, 500, 500, "acked"), NOW).score, 100);
   });
 
   it("scores a repeater from its readings, and falls back when it has none", () => {
@@ -56,9 +104,9 @@ describe("path book", () => {
     assert.equal(unknown, 50);
   });
 
-  it("ranks an acked path above an untried one, and fewer hops above more inside a tier", () => {
+  it("ranks an acked path first and a missed one last", () => {
     const book = sampleBook();
-    const [first, second, third] = rank(book.candidates);
+    const [first, second, third] = rank(book.candidates, Date.UTC(2026, 11, 7));
     assert.equal(first?.id, "path-a4-1c-90");
     assert.equal(second?.id, "path-a4-90-77");
     assert.equal(third?.id, "path-a4-1c-90-77");

@@ -11,7 +11,7 @@ function path(id: string, scoreBias: number): Candidate {
     attempts: scoreBias,
     acks: scoreBias,
     lastResult: scoreBias > 0 ? "acked" : "timeout",
-    lastTriedAt: 1,
+    lastTriedAt: Date.now(),
   };
 }
 
@@ -53,7 +53,7 @@ describe("path order", () => {
       attempts,
       acks,
       lastResult,
-      lastTriedAt: lastResult === "untried" ? null : 1,
+      lastTriedAt: lastResult === "untried" ? null : Date.now(),
     });
     const kept = [row("a", 2, 9, 9, "acked"), row("b", 2, 8, 8, "acked"), row("c", 2, 0, 9, "timeout")];
     const arrived = row("e", 2, 0, 0, "untried");

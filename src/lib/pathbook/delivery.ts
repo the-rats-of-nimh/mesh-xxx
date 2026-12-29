@@ -4,13 +4,14 @@ import type { Book, DeliveryStep } from "./types.ts";
 export type { DeliveryStep } from "./types.ts";
 
 /**
- * The attempt has two bits in every firmware, so a text gets four distinct packets. Three are direct.
- * The flood needs the fourth: repeating an attempt number repeats the packet, and every node that
- * already handled it drops it as a duplicate.
+ * The attempt has two bits in every firmware, so a text gets at most four distinct packets.
+ * Repeating a number repeats the packet, and every node that already handled it drops it as a duplicate.
+ * Two are direct. An ack returns over the contact's own path to us, and only a flood repairs that path,
+ * so more direct tries would mostly delay the repair.
  */
-export const DIRECT_BUDGET = 3;
+export const DIRECT_BUDGET = 2;
 
-/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most three tries, then one flood. */
+/** Tries the book from the top. A region scope limits floods only, so it never rules out a stored path. Locked slots stay put. At most two tries, then one flood. */
 export function deliveryPlan(book: Book, budget = DIRECT_BUDGET): DeliveryStep[] {
   const cap = Math.min(DIRECT_BUDGET, Math.max(0, Math.floor(budget)));
   const open = lineUp(book.candidates, book.queue);

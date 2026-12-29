@@ -24,16 +24,16 @@ function labels(steps: ReturnType<typeof deliveryPlan>): string[] {
 }
 
 describe("delivery plan", () => {
-  it("retries the only path three times, then floods", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["only"]))), ["0:only", "1:only", "2:only", "flood:3"]);
+  it("retries the only path twice, then floods", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["only"]))), ["0:only", "1:only", "flood:2"]);
   });
 
-  it("round-robins the direct tries across the ranked paths", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["a", "b"]))), ["0:a", "1:b", "2:a", "flood:3"]);
+  it("tries the best two paths once each", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c"]))), ["0:a", "1:b", "flood:2"]);
   });
 
-  it("does not spend more than three direct tries when more are asked for", () => {
-    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c", "d", "e", "f"]), 8)), ["0:a", "1:b", "2:c", "flood:3"]);
+  it("does not spend more than two direct tries when more are asked for", () => {
+    assert.deepEqual(labels(deliveryPlan(book(["a", "b", "c", "d", "e", "f"]), 8)), ["0:a", "1:b", "flood:2"]);
   });
 
   it("never repeats an attempt number, because a repeat is dropped as a duplicate packet", () => {
